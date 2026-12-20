@@ -17,3 +17,15 @@ services/testbed/qa/
 data/*.mp4
 data/temp_vision/
 data/*.bak-*
+
+# Archivos nuevos de ejecución y secretos locales
+.env.*
+!.env.example
+data/dataset_recoleccion/
+data/*.db*
+data/*.json
+!data/prompt_lista_ejercicios.json
+resources/rutinas_generadas/
+exports/
+*.mp4
+.pytest_cache/

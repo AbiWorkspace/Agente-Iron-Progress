@@ -1,21 +1,26 @@
 import asyncio
 import os
+import threading
 
 from faster_whisper import WhisperModel
 
 from core.config import settings
 
-# 1. CARGAMOS EL MODELO EN MEMORIA (Fuera de las funciones para que cargue solo 1 vez)
-# Usamos el modelo "small" (rápido y muy preciso en español) y forzamos CPU en int8 para estabilidad.
-print("Cargando modelo Whisper para audios...")
-modelo_whisper = WhisperModel(
-    "small",
-    device="cpu",
-    compute_type="int8", # Excelente para CPU
-    cpu_threads=8,
-    num_workers=4
-)
-print("¡Oídos del Coach listos!")
+_modelo_whisper = None
+_lock_whisper = threading.Lock()
+
+
+def _obtener_whisper():
+    """Descargar sólo al recibir audio, fuera del bucle de eventos de FastAPI."""
+    global _modelo_whisper
+    with _lock_whisper:
+        if _modelo_whisper is None:
+            _modelo_whisper = WhisperModel(
+                "small", device="cpu", compute_type="int8",
+                cpu_threads=min(8, os.cpu_count() or 2), num_workers=1,
+            )
+        return _modelo_whisper
+
 
 # Vocabulario de gimnasio: mejora muchísimo los números y los nombres de ejercicios.
 PROMPT_INICIAL_WHISPER = (
@@ -36,7 +41,7 @@ def _transcribir(ruta_audio: str) -> str:
     """Transcripción completa (bloqueante). Se ejecuta SIEMPRE dentro de un hilo:
     `transcribe` devuelve un generador perezoso, así que el cómputo real ocurre al
     consumirlo aquí dentro."""
-    segmentos, _info = modelo_whisper.transcribe(
+    segmentos, _info = _obtener_whisper().transcribe(
         ruta_audio,
         language="es",
         beam_size=5,

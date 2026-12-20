@@ -5,6 +5,7 @@ services/vbt/configuracion.py — Configuración central, umbrales y calibració
 from __future__ import annotations
 
 import inspect
+from functools import lru_cache
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -104,9 +105,17 @@ CONFIG = ConfigVBT()
 _KWARGS_FP16: Optional[dict] = None
 
 
+@lru_cache(maxsize=1)
+def dispositivo_yolo():
+    import torch
+    return 0 if torch.cuda.is_available() else "cpu"
+
+
 def _kwargs_fp16(metodo) -> dict:
     """Devuelve {} , {'quantize': 'fp16'} o {'half': True} según la versión instalada de Ultralytics."""
     global _KWARGS_FP16
+    if dispositivo_yolo() == "cpu":
+        return {}
     if _KWARGS_FP16 is not None:
         return _KWARGS_FP16
 

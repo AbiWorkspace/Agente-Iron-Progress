@@ -14,7 +14,7 @@ from scipy.signal import savgol_filter
 from scipy.ndimage import median_filter
 from ultralytics import YOLO
 
-from services.vbt.configuracion import ConfigVBT, CONFIG, logger, _kwargs_fp16
+from services.vbt.configuracion import ConfigVBT, CONFIG, logger, _kwargs_fp16, dispositivo_yolo
 from services.vbt.utilidades_video import _obtener_modelo_yolo
 
 
@@ -217,7 +217,7 @@ class EstimadorPose:
         if not self.activo:
             return
         try:
-            pred = self.modelo.predict(frame, conf=0.25, imgsz=640, device=0,
+            pred = self.modelo.predict(frame, conf=0.25, imgsz=640, device=dispositivo_yolo(),
                                        max_det=4, verbose=False,
                                        **_kwargs_fp16(self.modelo.predict))
         except Exception as e:

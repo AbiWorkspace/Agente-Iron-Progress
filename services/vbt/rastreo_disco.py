@@ -13,7 +13,7 @@ from typing import Optional, Union
 import numpy as np
 from ultralytics import YOLO
 
-from services.vbt.configuracion import ConfigVBT, CONFIG, logger, _kwargs_fp16
+from services.vbt.configuracion import ConfigVBT, CONFIG, logger, _kwargs_fp16, dispositivo_yolo
 from services.vbt.modelos_datos import Deteccion
 from services.vbt.utilidades_video import _obtener_modelo_yolo
 
@@ -259,7 +259,7 @@ class RastreadorDisco:
                 iou=self.cfg.iou_nms,
                 max_det=self.cfg.max_detecciones,
                 imgsz=self.cfg.imgsz,
-                device=0,
+                device=dispositivo_yolo(),
                 verbose=False,
             )
         except Exception as e:

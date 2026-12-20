@@ -146,7 +146,7 @@ async def lifespan(app: FastAPI):
 # 1. Inicializamos FastAPI con metadatos de produccion
 app = FastAPI(
     title="Iron Progress V9 - Coach Predictivo",
-    description="Motor de IA local para planificación proactiva vía WhatsApp",
+    description="Motor de IA configurable para planificación proactiva vía WhatsApp",
     version=VERSION,
     lifespan=lifespan,
 )
@@ -167,9 +167,16 @@ app.add_middleware(
 app.include_router(whatsapp_router, prefix="/api/v1")
 
 
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    return {"estado": "operativo"}
+
+
 # 4. Endpoint de Salud (Health Check)
 @app.get("/", tags=["Sistema"])
-def health_check():
+async def health_check():
+    if settings.es_produccion:
+        return await healthz()
     return {
         "estado": "operativo",
         "motor": "Iron Progress V9 (Lifespan + APScheduler activos)",

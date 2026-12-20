@@ -1,0 +1,40 @@
+# --- API y servidor ---
+fastapi==0.139.2
+uvicorn==0.51.0
+httpx==0.28.1
+requests==2.34.2
+python-dotenv==1.2.2
+aiofiles==25.1.0
+
+# --- LLM local (Ollama) y RAG ---
+ollama==0.6.2
+langchain-ollama==1.1.0
+langchain-chroma==1.1.0
+chromadb==1.5.9
+
+# --- Planificación proactiva y gráficas ---
+apscheduler==3.11.3
+matplotlib==3.11.1
+seaborn==0.13.2
+
+# --- Cálculo y modelo predictivo ---
+numpy==1.26.4
+pandas==3.0.3
+scikit-learn==1.7.2
+joblib==1.5.3
+
+# --- Visión (VBT + clasificador de ejercicios) ---
+opencv-python==4.11.0.86
+mediapipe==0.10.21
+ultralytics==8.4.104
+moviepy==2.2.1
+
+# --- Audio ---
+faster-whisper==1.2.1
+opencv-contrib-python==4.11.0.86
+torch @ https://download.pytorch.org/whl/cpu/torch-2.5.1%2Bcpu-cp312-cp312-linux_x86_64.whl
+torchvision @ https://download.pytorch.org/whl/cpu/torchvision-0.20.1%2Bcpu-cp312-cp312-linux_x86_64.whl
+lap==0.5.13
+jsonschema==4.26.0
+opentelemetry-exporter-otlp-proto-grpc==1.27.0
+opentelemetry-sdk==1.27.0

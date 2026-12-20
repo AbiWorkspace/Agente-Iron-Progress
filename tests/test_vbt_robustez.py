@@ -11,6 +11,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from scipy.integrate import trapezoid
 
 
 def cargar_modulos():
@@ -172,7 +173,7 @@ def test_mpv_frenado_y_media_con_pausas():
     m = Maquina(CFG, 100)
     ts = np.arange(0, .611, .01)
     vs = np.interp(ts, [0, .1, .3, .36, .61], [0, 1, 1, 0, 0])
-    media = float(np.trapezoid(vs, ts) / ts[-1])
+    media = float(trapezoid(vs, ts) / ts[-1])
     mpv = m._calcular_mpv(ts, vs, media)
     assert .80 < mpv < .86
     assert mpv > media
