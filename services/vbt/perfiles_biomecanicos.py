@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Optional, Union
 
 import numpy as np
+from services.vbt.configuracion import CONFIG, ConfigVBT
 
 
 # ==============================================================================
@@ -231,38 +232,75 @@ def estimar_zona_intensidad(pct_1rm: Optional[float]) -> str:
 
 
 def calcular_velocity_loss(registro: list) -> Optional[float]:
-    """Pérdida de velocidad %: repetición MÁS RÁPIDA de la serie vs la última."""
+    """VL de la última rep frente a la mejor previa comparable; None si no comparable."""
     if len(registro) < 2:
         return None
-    v_best = max(r.v_avg for r in registro)
-    v_last = registro[-1].v_avg
-    if v_best <= 0:
+    _recalcular_vl_por_rep(registro)
+    if sum(r.comparable_vl for r in registro) < 2:
         return None
-    return float(round(((v_best - v_last) / v_best) * 100.0, 1))
+    return registro[-1].vl_pct
 
 
-def _recalcular_vl_por_rep(registro: list) -> None:
-    """Rellena rep.vl_pct de TODAS las reps contra la más rápida de la serie."""
+def _recalcular_vl_por_rep(registro: list, cfg: ConfigVBT = CONFIG) -> None:
+    """Referencia causal: una rep futura más rápida no genera fatiga retroactiva.
+
+    El ROM se compara con la primera repetición válida, no con una media futura.
+    None significa VL no interpretable, nunca fatiga cero.
+    """
     if not registro:
         return
-    v_best = max(r.v_avg for r in registro)
-    if v_best <= 0:
-        return
+    v_best = 0.0
+    rom_ref = None
     for r in registro:
-        r.vl_pct = float(round(((v_best - r.v_avg) / v_best) * 100.0, 1))
+        valida = (math.isfinite(r.v_avg) and r.v_avg > 0
+                  and math.isfinite(r.rom_cm) and r.rom_cm > 0
+                  and getattr(r, "cobertura_pct", 100.) >= cfg.cobertura_min_rep * 100)
+        if valida and rom_ref is None:
+            rom_ref = r.rom_cm
+        r.comparable_vl = bool(valida and abs(r.rom_cm / rom_ref - 1.0) <= cfg.tolerancia_rom_vl)
+        if not r.comparable_vl:
+            r.vl_pct = None
+            continue
+        v_best = max(v_best, r.v_avg)
+        r.vl_pct = float(round(max(0.0, (1.0 - r.v_avg / v_best) * 100.0), 1))
+
+
+def resumir_control_intraserie(registro: list, carga_kg: Optional[float] = None,
+                              cfg: ConfigVBT = CONFIG) -> dict:
+    """Volumen medido y primer cruce de VL; no infiere reps no observadas ni fallo."""
+    _recalcular_vl_por_rep(registro, cfg)
+    comparables = [r for r in registro if r.comparable_vl]
+    cruce = next((i for i, r in enumerate(registro)
+                  if r.vl_pct is not None and r.vl_pct >= cfg.umbral_vl_control_pct), None)
+    duracion = sum(r.tiempo_s for r in registro)
+    desplazamiento = sum(r.rom_cm for r in registro) / 100.
+    return {
+        "reps_observadas": len(registro), "reps_comparables": len(comparables),
+        "umbral_vl_pct": cfg.umbral_vl_control_pct,
+        "rep_umbral": registro[cruce].rep if cruce is not None else None,
+        "reps_despues_umbral": len(registro) - cruce - 1 if cruce is not None else 0,
+        "tonelaje_kg": round(carga_kg * len(registro), 2)
+            if carga_kg is not None and math.isfinite(carga_kg) and carga_kg > 0 else None,
+        "desplazamiento_total_m": round(desplazamiento, 3),
+        "tiempo_concentrico_total_s": round(duracion, 3),
+        "v_media_temporal_m_s": round(desplazamiento / duracion, 3) if duracion > 0 else None,
+        "v_media_repeticiones_m_s": round(float(np.mean([r.v_avg for r in registro])), 3) if registro else None,
+        "vl_media_pct": round(float(np.mean([r.vl_pct for r in comparables])), 1) if len(comparables) >= 2 else None,
+        "metrica_fatiga": "perdida_de_velocidad_concentrica_comparable",
+    }
 
 
 def _clasificar_estimulo(vl_pct: Optional[float]) -> str:
     """Traduce el VL% de la serie al tipo de adaptación predominante."""
     if vl_pct is None:
-        return "single (sin fatiga intra-serie medible)"
+        return "sin pérdida de velocidad intra-serie interpretable"
     if vl_pct < 10:
-        return "estímulo de potencia/velocidad: fatiga mínima, fibras rápidas intactas"
+        return "pérdida de velocidad baja (<10%)"
     if vl_pct < 20:
-        return "estímulo de fuerza: fatiga controlada, zona óptima para progresar carga"
+        return "pérdida de velocidad de 10–20%"
     if vl_pct < 30:
-        return "estímulo de hipertrofia: alto estrés mecánico y metabólico"
-    return "al borde del fallo: costo de recuperación alto (48-72 h)"
+        return "pérdida de velocidad de 20–30%"
+    return "pérdida de velocidad alta (≥30%); no determina por sí sola el fallo"
 
 
 def _json_safe(obj):

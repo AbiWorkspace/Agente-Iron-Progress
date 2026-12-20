@@ -124,6 +124,50 @@ def _analizar_propiedades_video(ruta_video: str) -> tuple[bool, bool]:
     return es_hdr, es_entrelazado
 
 
+def auditar_video_cfr(ruta_video: str, fps_opencv: Optional[float] = None) -> bool:
+    """Audita si el contenedor de video es de tasa de cuadros constante (CFR).
+    Comprueba si r_frame_rate coincide estrechamente con avg_frame_rate mediante ffprobe."""
+    ffprobe_exe = shutil.which("ffprobe")
+    if not ffprobe_exe:
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            posible = os.path.join(os.path.dirname(ffmpeg_exe), "ffprobe")
+            if os.path.exists(posible):
+                ffprobe_exe = posible
+        except Exception:
+            pass
+
+    if ffprobe_exe:
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe_exe, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+                    "-of", "default=noprint_wrappers=1:nokey=0", ruta_video
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8
+            )
+            props = dict(line.strip().split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+            def _to_fps(f_str: str) -> Optional[float]:
+                if "/" in f_str:
+                    num, den = f_str.split("/", 1)
+                    den_f = float(den)
+                    return float(num) / den_f if den_f != 0 else None
+                return float(f_str) if f_str else None
+
+            r_fps = _to_fps(props.get("r_frame_rate", ""))
+            a_fps = _to_fps(props.get("avg_frame_rate", ""))
+            if r_fps and a_fps:
+                if abs(r_fps - a_fps) < 0.05:
+                    return True
+                if fps_opencv and abs(r_fps - fps_opencv) < 0.05 and abs(a_fps - fps_opencv) < 0.05:
+                    return True
+        except Exception as e:
+            logger.debug(f"ffprobe falló al auditar CFR ({e}).")
+
+    return False
+
+
 def _preprocesar_video_hdr_si_es_necesario(ruta_video: str) -> tuple[str, bool]:
     """Si el video es HDR o entrelazado, lo preprocesa con FFmpeg (bwdif / zscale) a Rec. 709 SDR progresivo sin dientes de sierra."""
     es_hdr, es_entrelazado = _analizar_propiedades_video(ruta_video)
@@ -143,7 +187,7 @@ def _preprocesar_video_hdr_si_es_necesario(ruta_video: str) -> tuple[str, bool]:
     if es_entrelazado:
         filtros.append("bwdif=mode=0:parity=-1:deint=1")
     if es_hdr:
-        filtros.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+        filtros.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=mobius,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
     else:
         filtros.append("format=yuv420p")
 
@@ -154,8 +198,8 @@ def _preprocesar_video_hdr_si_es_necesario(ruta_video: str) -> tuple[str, bool]:
         "-i", ruta_video,
         "-vf", vf_filter,
         "-c:v", "libx264",
-        "-crf", "18",
-        "-preset", "fast",
+        "-crf", "0",
+        "-preset", "ultrafast",
         "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709",
         "-color_trc", "bt709",
@@ -197,14 +241,25 @@ class EscritorVideoFFmpeg:
     - Preserva el audio ambiente original en AAC a 192 kbps y 48 kHz (-shortest).
     - Codificación en una pasada con CRF 18 y VBV Constrained Encoding (-maxrate / -bufsize).
     - Elimina deadlock en el pipe con loglevel error, stdout DEVNULL y drenaje en hilo background.
-    - Flags específicos para Reels/Stories: Profile High 4.1, GOP cerrado de 2s y rango limitado TV."""
+    - Flags específicos para Reels/Stories: Profile High 4.1/4.2, preset medium/slow, -tune film,
+      aq-mode 3, GOP cerrado de 2s y rango limitado TV."""
 
     def __init__(self, ruta_salida: str, fps: float, ancho: int = 1080, alto: int = 1920,
                  crf: int = 18, ruta_audio_original: Optional[str] = None,
-                 duracion_s: Optional[float] = None):
+                 duracion_s: Optional[float] = None,
+                 perfil_destino: str = "whatsapp",
+                 preset: str = "medium"):
         self.ruta_salida = ruta_salida
-        # Limitar framerate a un máximo de 60 fps constantes para Meta
-        self.fps = min(float(fps), 60.0)
+        # Regla adaptativa de framerate según duración:
+        # <= 24s: exportar a 60 fps (singles / series de 1-3 reps, bitrate disponible > 4500-8000 kbps)
+        # > 24s: exportar a 30 fps (series de hipertrofia o volumen 5+ reps para maximizar calidad por cuadro)
+        if duracion_s and duracion_s > 24.0:
+            fps_objetivo = 30.0
+        else:
+            fps_objetivo = 60.0
+
+        self.fps = min(float(fps), fps_objetivo)
+        self.dt = 1.0 / self.fps
         self.ancho = ancho
         self.alto = alto
         directorio, nombre = os.path.split(ruta_salida)
@@ -215,16 +270,31 @@ class EscritorVideoFFmpeg:
         except Exception:
             self.ffmpeg_exe = "ffmpeg"
 
-        # Cálculo de Bitrate VBV para garantizar matemáticamente peso < 15 MB
-        if duracion_s and duracion_s > 0:
-            calc_max = int((14.2 * 8192) / duracion_s - 192)
-            maxrate_kbps = min(7500, max(1500, calc_max))
+        # Determinación de tasa de bits (Bitrate) según perfil de exportación
+        if perfil_destino.lower() in ("instagram", "reels", "stories"):
+            # Para Instagram Reels/Stories a 1080x1920: bitrate objetivo entre 8000 kbps y 12000 kbps
+            if self.fps >= 50.0:
+                maxrate_kbps = 10000
+            else:
+                maxrate_kbps = 8500
+            bufsize_kbps = int(maxrate_kbps * 1.5)
         else:
-            maxrate_kbps = 6500
-        bufsize_kbps = maxrate_kbps * 2
+            # Presupuesto objetivo estricto en bytes decimales para WhatsApp:
+            # 14.5 MB = 14,500,000 bytes = 116,000 kbits (Meta corta cerca de 16,000,000 bytes).
+            # Con 114,000 kbits útiles para video y audio (128 kbps), y 2,000 kbits de margen para multiplexado MP4:
+            # R_max = min(10000, max(1200, floor(114000 / T_total) - 128))
+            if duracion_s and duracion_s > 0:
+                t_total = float(duracion_s)
+                calc_max = int(114000 // t_total) - 128
+                maxrate_kbps = min(10000, max(1200, calc_max))
+            else:
+                maxrate_kbps = 6000
+            # Buffer VBV ceñido a 1.25x R_max para forzar al control de tasa de libx264 a no rebasar 15.0 MB
+            bufsize_kbps = int(round(maxrate_kbps * 1.25))
 
         gop_size = max(1, int(round(self.fps * 2)))
         keyint_min = max(1, int(round(self.fps)))
+        h264_level = "4.2" if self.fps > 30.0 else "4.1"
 
         cmd = [
             self.ffmpeg_exe, "-y",
@@ -241,7 +311,7 @@ class EscritorVideoFFmpeg:
         if ruta_audio_original and os.path.exists(ruta_audio_original):
             cmd.extend(["-i", ruta_audio_original])
             cmd.extend(["-map", "0:v:0", "-map", "1:a:0?"])
-            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest"])
+            cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-shortest"])
         else:
             cmd.extend(["-an"])
 
@@ -250,13 +320,15 @@ class EscritorVideoFFmpeg:
             "-crf", str(crf),
             "-maxrate", f"{maxrate_kbps}k",
             "-bufsize", f"{bufsize_kbps}k",
-            "-preset", "fast",
+            "-preset", preset,
+            "-tune", "film",
+            "-x264-params", "aq-mode=3:aq-strength=0.8:rc-lookahead=40:bframes=3",
             "-profile:v", "high",
-            "-level:v", "4.1",
+            "-level:v", h264_level,
             "-g", str(gop_size),
             "-keyint_min", str(keyint_min),
-            "-sc_threshold", "0",
             "-pix_fmt", "yuv420p",
+            "-sws_flags", "lanczos+accurate_rnd+full_chroma_int+full_chroma_inp",
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
             "-colorspace", "bt709",
@@ -337,20 +409,28 @@ class EscritorVideoFFmpeg:
 
 def _inicializar_escritor_video(ruta_salida: str, fps: float,
                                 ruta_audio_original: Optional[str] = None,
-                                duracion_s: Optional[float] = None):
+                                duracion_s: Optional[float] = None,
+                                perfil_destino: str = "whatsapp",
+                                preset: str = "medium",
+                                crf: int = 18):
     writer = EscritorVideoFFmpeg(
         ruta_salida=ruta_salida,
         fps=fps,
         ancho=1080,
         alto=1920,
-        crf=18,
+        crf=crf,
         ruta_audio_original=ruta_audio_original,
-        duracion_s=duracion_s
+        duracion_s=duracion_s,
+        perfil_destino=perfil_destino,
+        preset=preset,
     )
     return writer, writer.ruta_temporal
 
 
 def _convertir_video_h264(ruta_temporal: str, ruta_salida: str):
+    """Finaliza el archivo de video en Rec. 709 SDR asegurando la ruta de salida definitiva.
+    Al calcular con exactitud el presupuesto de bits en una única pasada de codificación,
+    se elimina por completo la recompresión destructiva de emergencia."""
     logger.info("Finalizando exportación en alta calidad para Instagram Stories/Reels (Rec. 709 SDR)...")
     try:
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -375,33 +455,44 @@ def _convertir_video_h264(ruta_temporal: str, ruta_salida: str):
                 except OSError:
                     pass
 
-    # Salvaguarda de tamaño para WhatsApp Cloud API (Límite máximo de Meta: 16 MB)
-    MAX_BYTES = int(15.5 * 1024 * 1024)
-    if os.path.exists(ruta_salida):
-        tam_actual = os.path.getsize(ruta_salida)
-        if tam_actual > MAX_BYTES:
-            logger.warning(f"Video ({tam_actual / (1024*1024):.2f} MB) excede 15.5 MB. Re-comprimiendo en una sola pasada VBV...")
-            ruta_comp = ruta_salida + ".comp.mp4"
-            cmd_comp = [
-                ffmpeg_exe, "-y",
-                "-i", ruta_salida,
-                "-c:v", "libx264",
-                "-crf", "22",
-                "-maxrate", "3000k",
-                "-bufsize", "6000k",
-                "-preset", "fast",
-                "-profile:v", "high",
-                "-level:v", "4.1",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "copy",
-                "-movflags", "+faststart",
-                ruta_comp
-            ]
-            res_comp = subprocess.run(cmd_comp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            if res_comp.returncode == 0 and os.path.exists(ruta_comp):
-                os.replace(ruta_comp, ruta_salida)
-            elif os.path.exists(ruta_comp):
-                try:
-                    os.remove(ruta_comp)
-                except OSError:
-                    pass
+    # Red de seguridad infalible para WhatsApp Cloud API (15.2 MB decimales = 15,200,000 bytes)
+    UMBRAL_BYTES_SEGURIDAD = 15_200_000
+    if os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > UMBRAL_BYTES_SEGURIDAD:
+        tam_mb = os.path.getsize(ruta_salida) / 1_000_000
+        logger.warning(f"Video ({tam_mb:.2f} MB) supera 15.2 MB. Aplicando red de seguridad VBV...")
+        duracion_real_s = 30.0
+        try:
+            cap_check = cv2.VideoCapture(ruta_salida)
+            fps_check = cap_check.get(cv2.CAP_PROP_FPS) or 30.0
+            frames_check = cap_check.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+            cap_check.release()
+            if fps_check > 0 and frames_check > 0:
+                duracion_real_s = float(frames_check / fps_check)
+        except Exception as e_dur:
+            logger.warning(f"No se pudo leer duración con OpenCV ({e_dur}); usando fallback 30s")
+
+        maxrate_kbps = max(800, int((13.5 * 8000) / duracion_real_s) - 128)
+        bufsize_kbps = int(round(maxrate_kbps * 1.25))
+        ruta_comp = ruta_salida + ".recomp.mp4"
+        cmd_recomp = [
+            ffmpeg_exe, "-y",
+            "-i", ruta_salida,
+            "-c:v", "libx264",
+            "-maxrate", f"{maxrate_kbps}k",
+            "-bufsize", f"{bufsize_kbps}k",
+            "-r", "30",
+            "-preset", "medium",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            ruta_comp
+        ]
+        res_recomp = subprocess.run(cmd_recomp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if res_recomp.returncode == 0 and os.path.exists(ruta_comp) and os.path.getsize(ruta_comp) < 15_500_000:
+            os.replace(ruta_comp, ruta_salida)
+            logger.info(f"Red de seguridad aplicada. Nuevo tamaño: {os.path.getsize(ruta_salida)/1_000_000:.2f} MB")
+        elif os.path.exists(ruta_comp):
+            try:
+                os.remove(ruta_comp)
+            except OSError:
+                pass

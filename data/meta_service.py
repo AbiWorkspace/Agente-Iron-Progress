@@ -1,3 +1,4 @@
+import os
 import time
 
 import requests
@@ -137,3 +138,167 @@ def enviar_mensaje_whatsapp(telefono_destino: str, texto: str) -> bool:
             time.sleep(PAUSA_ENTRE_FRAGMENTOS)
 
     return todo_ok
+
+
+# ==============================================================================
+# RED DE SEGURIDAD Y ENVÍO DE VIDEO / DOCUMENTO HD
+# ==============================================================================
+def aplicar_red_seguridad_video(ruta_video: str) -> str:
+    """Verifica que el archivo no supere el umbral estricto de 15,200,000 bytes (15.2 MB decimales).
+    Si lo supera, calcula dinámicamente el maxrate requerido en función de la duración real,
+    fuerza -r 30 y verifica que el archivo final pese menos de 15,500,000 bytes."""
+    UMBRAL_BYTES = 15_200_000
+    if not os.path.exists(ruta_video) or os.path.getsize(ruta_video) <= UMBRAL_BYTES:
+        return ruta_video
+
+    tam_mb = os.path.getsize(ruta_video) / 1_000_000
+    print(f"[RE-COMPRESION WHATSAPP]: El video pesa {tam_mb:.2f} MB. Comprimiendo para Meta (<15.2 MB)...")
+    duracion_real_s = 30.0
+    try:
+        import cv2
+        cap = cv2.VideoCapture(ruta_video)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        cap.release()
+        if fps > 0 and frames > 0:
+            duracion_real_s = float(frames / fps)
+    except Exception as e:
+        print(f"[RE-COMPRESION WHATSAPP]: No se pudo medir duración con cv2 ({e}); usando 30s")
+
+    maxrate_kbps = max(800, int((13.5 * 8000) / duracion_real_s) - 128)
+    bufsize_kbps = int(round(maxrate_kbps * 1.25))
+
+    import subprocess
+    import imageio_ffmpeg
+    try:
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        ffmpeg_exe = "ffmpeg"
+
+    ruta_comp = ruta_video + ".meta_wa.mp4"
+    cmd = [
+        ffmpeg_exe, "-y", "-i", ruta_video,
+        "-c:v", "libx264",
+        "-maxrate", f"{maxrate_kbps}k",
+        "-bufsize", f"{bufsize_kbps}k",
+        "-r", "30",
+        "-preset", "medium",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart",
+        ruta_comp
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if res.returncode == 0 and os.path.exists(ruta_comp) and os.path.getsize(ruta_comp) < 15_500_000:
+        os.replace(ruta_comp, ruta_video)
+        print(f"[RE-COMPRESION WHATSAPP]: Red de seguridad aplicada. Nuevo tamaño: {os.path.getsize(ruta_video)/1_000_000:.2f} MB")
+    elif os.path.exists(ruta_comp):
+        try:
+            os.remove(ruta_comp)
+        except OSError:
+            pass
+
+    return ruta_video
+
+
+def enviar_video_whatsapp(telefono_destino: str, ruta_video: str, caption: str = "") -> bool:
+    """Envía un archivo de video a WhatsApp. Si la subida como type: 'video' devuelve
+    error 100 (Archivo demasiado grande) o falla por tamaño, conmuta automáticamente
+    al tipo 'document' (soporta hasta 100 MB y conserva calidad HD original)."""
+    if not settings.ACCESS_TOKEN or not settings.PHONE_NUMBER_ID:
+        print("[ERROR CONFIG] Falta WHATSAPP_ACCESS_TOKEN o PHONE_NUMBER_ID; no se puede enviar video.")
+        return False
+
+    ruta_video = aplicar_red_seguridad_video(ruta_video)
+    url_upload = f"{settings.GRAPH_URL}/{settings.PHONE_NUMBER_ID}/media"
+    url_messages = f"{settings.GRAPH_URL}/{settings.PHONE_NUMBER_ID}/messages"
+    headers_auth = {"Authorization": f"Bearer {settings.ACCESS_TOKEN}"}
+
+    media_id = None
+    es_documento = False
+
+    # Intento 1: Subir como video/mp4
+    try:
+        with open(ruta_video, "rb") as f_video:
+            archivos = {"file": (os.path.basename(ruta_video), f_video, "video/mp4")}
+            resp_upload = _sesion.post(url_upload, headers=headers_auth,
+                                       data={"messaging_product": "whatsapp"},
+                                       files=archivos, timeout=180.0)
+        if resp_upload.status_code == 200:
+            media_id = resp_upload.json().get("id")
+        elif resp_upload.status_code == 400 and ("100" in resp_upload.text or "demasiado grande" in resp_upload.text.lower()):
+            print(f"[FALLBACK DOCUMENTO HD]: Meta rechazó /media como video ({resp_upload.status_code}). Intentando como documento HD...")
+            es_documento = True
+        else:
+            print(f"[ERROR UPLOAD VIDEO]: {resp_upload.text[:400]}")
+            return False
+    except Exception as e:
+        print(f"[ERROR UPLOAD VIDEO EXCEPTION]: {e}")
+        es_documento = True
+
+    # Fallback de subida como documento si fue rechazado por tamaño
+    if es_documento or not media_id:
+        try:
+            with open(ruta_video, "rb") as f_video:
+                archivos_doc = {"file": (os.path.basename(ruta_video), f_video, "application/octet-stream")}
+                resp_doc_up = _sesion.post(url_upload, headers=headers_auth,
+                                           data={"messaging_product": "whatsapp"},
+                                           files=archivos_doc, timeout=180.0)
+            if resp_doc_up.status_code == 200:
+                media_id = resp_doc_up.json().get("id")
+                es_documento = True
+            else:
+                print(f"[ERROR UPLOAD DOCUMENT]: {resp_doc_up.text[:400]}")
+                return False
+        except Exception as e_doc:
+            print(f"[ERROR UPLOAD DOCUMENT EXCEPTION]: {e_doc}")
+            return False
+
+    time.sleep(2)
+
+    # Intento de envío como video (si no fue marcado como documento)
+    if not es_documento:
+        payload_video = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": telefono_destino,
+            "type": "video",
+            "video": {"id": media_id, "caption": caption},
+        }
+        try:
+            resp_envio = _sesion.post(url_messages, headers=headers_auth, json=payload_video, timeout=60.0)
+            if resp_envio.status_code in (200, 201):
+                print("[EXITO META]: Video entregado exitosamente a la API de WhatsApp.")
+                return True
+            elif resp_envio.status_code == 400 and ("100" in resp_envio.text or "demasiado grande" in resp_envio.text.lower()):
+                print("[FALLBACK DOCUMENTO HD]: Error 100 de Graph API al enviar video. Conmutando a type: document...")
+                es_documento = True
+            else:
+                print(f"[ERROR META VIDEO]: {resp_envio.text[:400]}")
+                return False
+        except Exception as e_v_send:
+            print(f"[ERROR META VIDEO EXCEPTION]: {e_v_send}. Conmutando a document...")
+            es_documento = True
+
+    # Envío como documento HD sin compresión
+    payload_doc = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": telefono_destino,
+        "type": "document",
+        "document": {
+            "id": media_id,
+            "caption": caption,
+            "filename": os.path.basename(ruta_video),
+        },
+    }
+    try:
+        resp_doc = _sesion.post(url_messages, headers=headers_auth, json=payload_doc, timeout=60.0)
+        if resp_doc.status_code in (200, 201):
+            print("[EXITO META]: Video entregado como Documento HD (sin compresión) a WhatsApp.")
+            return True
+        print(f"[ERROR META DOCUMENT]: {resp_doc.text[:400]}")
+        return False
+    except Exception as e_d_send:
+        print(f"[ERROR META DOCUMENT EXCEPTION]: {e_d_send}")
+        return False

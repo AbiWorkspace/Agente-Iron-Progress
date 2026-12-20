@@ -51,6 +51,8 @@ class ConfigVBT:
     # Estabilidad de la escala px->m
     frames_semilla_escala: int = 10         # Mediana de los primeros N discos
     salto_max_escala: float = 0.28          # Rechaza discos de distinto diámetro/profundidad
+    dispersion_max_escala: float = 0.06    # MAD relativa máxima para aceptar calibración
+    frames_confirmar_reenganche: int = 3   # Nuevo ID debe persistir antes de aceptarlo
 
     # Cinemática
     ventana_s: float = 0.233                # Ancho temporal del ajuste local
@@ -60,6 +62,11 @@ class ConfigVBT:
     vel_max_valida: float = 3.5             # m/s — techo físico en barra
     umbral_ruido_prop: float = 0.08         # m/s — micro-pausas / ruido
     vel_sticking: float = 0.05              # m/s — barra clavada (sticking point)
+    gap_max_metricas_s: float = 0.12       # No interpolar oclusiones largas
+    cobertura_min_rep: float = 0.85        # Fracción observada de la concéntrica
+    filtro_corte_hz: float = 5.0
+    tolerancia_rom_vl: float = 0.15        # Comparabilidad con ROM de la primera rep
+    umbral_vl_control_pct: float = 20.0    # Umbral configurable, no prescripción universal
 
     # Máquina de estados
     vel_min_registro: float = 0.05

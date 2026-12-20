@@ -10,10 +10,30 @@ from collections import deque
 from typing import Optional, Union
 
 import numpy as np
+from scipy.signal import savgol_filter
+from scipy.ndimage import median_filter
 from ultralytics import YOLO
 
 from services.vbt.configuracion import ConfigVBT, CONFIG, logger, _kwargs_fp16
 from services.vbt.utilidades_video import _obtener_modelo_yolo
+
+
+def _suavizar_serie_articular(valores: np.ndarray) -> np.ndarray:
+    """Aplica filtro de mediana de ventana 3 seguido de Savitzky-Golay
+    para eliminar outliers por oclusiones de disco/barra y suavizar la trayectoria articular."""
+    if valores.size < 3:
+        return valores
+    try:
+        med = median_filter(valores, size=3, mode="nearest")
+        n = valores.size
+        win = min(7, n if n % 2 == 1 else n - 1)
+        poly = min(2, win - 1)
+        if win >= 3 and poly >= 1:
+            return savgol_filter(med, window_length=win, polyorder=poly)
+        return med
+    except Exception as e:
+        logger.debug(f"Fallo en suavizado articular ({e}); usando serie original.")
+        return valores
 
 
 # ==============================================================================
@@ -21,51 +41,82 @@ from services.vbt.utilidades_video import _obtener_modelo_yolo
 # ==============================================================================
 class EstimadorCinematica:
     """
+    Nivel 1 (Tiempo Real Causal):
     Mantiene una ventana deslizante de (t, y) y devuelve el instante evaluado,
     la posición suavizada y la velocidad vertical CON SIGNO en m/s (+ sube, - baja).
+    Se utiliza exclusivamente para la telemetría en tiempo real (v_inst en HUD) y
+    disparar las transiciones preliminares de la máquina de estados.
+
+    Las métricas definitivas de la repetición (v_avg, v_peak, mpv) son calculadas
+    en Nivel 2 en MaquinaEstadosRep._cerrar_repeticion mediante filtrado de fase cero
+    (Butterworth bidireccional) e integración trapezoidal.
+
     Incluye compuerta anti-discontinuidad para evitar picos por saltos de caja.
     """
 
     def __init__(self, cfg: ConfigVBT = CONFIG, fps: Optional[float] = None):
         self.cfg = cfg
+        if fps is not None and (not math.isfinite(fps) or fps <= 0):
+            raise ValueError("fps debe ser positivo y finito")
         if fps and fps > 0:
             n = int(max(5, round(fps * cfg.ventana_s)))
         else:
             n = cfg.ventana_savgol
-        self.n = n
-        self.ts: deque = deque(maxlen=n)
-        self.ys: deque = deque(maxlen=n)
+        self.n = max(3, n)
+        self.ts: deque = deque(maxlen=self.n)
+        self.ys: deque = deque(maxlen=self.n)
         self.reinicios_por_hueco = 0
+        self.muestra_aceptada = False
+        self.muestras_rechazadas = 0
 
     def reiniciar(self):
         self.ts.clear()
         self.ys.clear()
+        self.muestra_aceptada = False
 
     def actualizar(self, t: float, y_px: float, m_por_px: float) -> tuple[float, float, float]:
         t = float(t)
         y_px = float(y_px)
 
+        self.muestra_aceptada = False
+        if not all(math.isfinite(z) for z in (t, y_px, m_por_px)) or m_por_px <= 0:
+            self.muestras_rechazadas += 1
+            return t, float(self.ys[-1]) if self.ys else 0.0, 0.0
+        if self.ts and t <= self.ts[-1]:
+            self.muestras_rechazadas += 1
+            return float(self.ts[-1]), float(self.ys[-1]), 0.0
+
         if self.ts:
             dt_ultimo = t - self.ts[-1]
+            # Un intervalo casi nulo no tiene resolución suficiente para derivar
+            # posición. Antes omitía la compuerta y convertía un salto en v_max.
+            if dt_ultimo < 1e-4:
+                self.muestras_rechazadas += 1
+                return float(self.ts[-1]), float(self.ys[-1]), 0.0
             # 1. Hueco temporal largo -> reinicio limpio de la ventana
             if dt_ultimo > self.cfg.gap_reinicio_s:
                 self.reinicios_por_hueco += 1
                 logger.debug(f"Hueco de {dt_ultimo:.2f}s sin disco: reiniciando ventana cinemática.")
                 self.reiniciar()
             # 2. Compuerta de velocidad implícita
-            elif dt_ultimo > 1e-4:
+            else:
                 v_implicita = abs(y_px - self.ys[-1]) * m_por_px / dt_ultimo
                 if v_implicita > self.cfg.vel_max_valida * 1.15:
                     logger.warning(
                         f"Salto discontinuo detectado en señal Y ({v_implicita:.2f} m/s implícitos): "
-                        f"se amortigua muestra para proteger el VBT."
+                        f"se rechaza muestra para proteger el VBT."
                     )
-                    dy_max_px = (self.cfg.vel_max_valida * dt_ultimo) / max(m_por_px, 1e-6)
-                    signo = 1.0 if y_px >= self.ys[-1] else -1.0
-                    y_px = float(self.ys[-1] + signo * dy_max_px)
+                    self.muestras_rechazadas += 1
+                    return t, float(self.ys[-1]), 0.0
+
+        self.muestra_aceptada = True
 
         self.ts.append(t)
         self.ys.append(y_px)
+        # Ventana en segundos: a VFR no debe depender sólo del número de frames.
+        while len(self.ts) > 3 and t - self.ts[0] > self.cfg.ventana_s:
+            self.ts.popleft()
+            self.ys.popleft()
 
         if len(self.ys) < 3:
             if len(self.ys) >= 2:
@@ -81,20 +132,28 @@ class EstimadorCinematica:
         ys = np.asarray(self.ys, dtype=float)
         t_rel = ts - ts[-1]
 
-        t_eval_rel = t_rel[-2]
-        t_eval_absoluto = float(ts[-2])
-        grado = self.cfg.poly_savgol if ts.size >= self.cfg.poly_savgol + 2 else 1
+        t_eval_rel = t_rel[-1]
+        t_eval_absoluto = float(ts[-1])
+        grado = min(max(1, self.cfg.poly_savgol), len(ts) - 2)
+        ancho_t = max(float(ts[-1] - ts[0]), 1e-6)
+        u = t_rel / ancho_t
 
         try:
-            coef = np.polyfit(t_rel, ys, grado)
+            # Huber iterativo: una caja ruidosa no domina la derivada en el borde.
+            coef = np.polyfit(u, ys, grado)
+            for _ in range(3):
+                residuos = ys - np.polyval(coef, u)
+                sigma = max(0.5, 1.4826 * float(np.median(np.abs(residuos - np.median(residuos)))))
+                pesos = np.minimum(1.0, 1.5 * sigma / np.maximum(np.abs(residuos), 1e-9))
+                coef = np.polyfit(u, ys, grado, w=np.sqrt(pesos))
         except Exception as e:
             logger.debug(f"Ajuste local falló ({e}); uso diferencia finita.")
             dt = ts[-1] - ts[-2]
             v = (-(ys[-1] - ys[-2]) / dt * m_por_px) if dt > 0 else 0.0
-            return t_eval_absoluto, float(ys[-2]), self._limitar(v)
+            return t_eval_absoluto, float(ys[-1]), self._limitar(v)
 
         y_ajustada = float(np.polyval(coef, t_eval_rel))
-        dy_dt = float(np.polyval(np.polyder(coef), t_eval_rel))
+        dy_dt = float(np.polyval(np.polyder(coef), 0.0)) / ancho_t
         v = -dy_dt * m_por_px
         return t_eval_absoluto, y_ajustada, self._limitar(v)
 
@@ -112,6 +171,8 @@ _KP = {"l_shoulder": 5, "r_shoulder": 6, "l_hip": 11, "r_hip": 12,
 
 def _angulo_3p(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> Optional[float]:
     """Ángulo (grados) en el vértice b del triángulo a-b-c."""
+    if not np.all(np.isfinite([a, b, c])):
+        return None
     ba, bc = a - b, c - b
     den = float(np.linalg.norm(ba) * np.linalg.norm(bc))
     if den < 1e-6:
@@ -131,6 +192,7 @@ class EstimadorPose:
         self.activo = False
         self.modelo = None
         self.serie: list = []        # [(t, angulo_rodilla, angulo_cadera)]
+        self.ultimo_centro_atleta: Optional[float] = None
         if not ruta_o_modelo_pose:
             return
         try:
@@ -147,6 +209,7 @@ class EstimadorPose:
     def reset(self) -> None:
         """Reinicia las series registradas del estimador de pose."""
         self.serie.clear()
+        self.ultimo_centro_atleta = None
 
     # --------------------------------------------------------------
     def procesar(self, frame: np.ndarray, t: float,
@@ -195,6 +258,12 @@ class EstimadorPose:
             idx = int(np.argmax(areas))
 
         xy = r.keypoints.xy[idx].cpu().numpy()
+        if r.boxes is not None and len(r.boxes) > idx:
+            box = r.boxes.xyxy[idx].cpu().numpy()
+            self.ultimo_centro_atleta = float((box[0] + box[2]) / 2.0)
+        elif len(xy) > 0:
+            self.ultimo_centro_atleta = float(np.mean(xy[:, 0]))
+
         if r.keypoints.conf is not None:
             conf = r.keypoints.conf[idx].cpu().numpy()
         else:
@@ -225,16 +294,23 @@ class EstimadorPose:
     # --------------------------------------------------------------
     def metricas_rep(self, t_ini: float, t_fin: float,
                      t_ini_concentrica: float) -> dict:
-        """Métricas articulares dentro de la ventana temporal de una rep."""
+        """Métricas articulares dentro de la ventana temporal de una rep con filtrado de outliers."""
         if not self.serie:
             return {}
         sel = [(t, k, h) for t, k, h in self.serie
                if (t_ini - 0.05) <= t <= (t_fin + 0.05)]
         if len(sel) < 4:
             return {}
-        ts = np.array([p[0] for p in sel])
-        rod = np.array([p[1] for p in sel])
-        cad = np.array([p[2] for p in sel])
+        ts = np.array([p[0] for p in sel], dtype=float)
+        rod_raw = np.array([p[1] for p in sel], dtype=float)
+        cad_raw = np.array([p[2] for p in sel], dtype=float)
+        if (not np.all(np.isfinite([ts, rod_raw, cad_raw])) or np.any(np.diff(ts) <= 0)
+                or np.any(np.diff(ts) > self.cfg.gap_reinicio_s)):
+            return {}
+
+        # Filtro de mediana ventana 3 + suavizado Savitzky-Golay contra outliers
+        rod = _suavizar_serie_articular(rod_raw)
+        cad = _suavizar_serie_articular(cad_raw)
 
         out = {"angulo_rodilla_min": float(round(float(rod.min()), 1)),
                "angulo_cadera_min": float(round(float(cad.min()), 1))}

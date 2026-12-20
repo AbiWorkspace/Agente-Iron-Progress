@@ -45,7 +45,7 @@ class RastreadorDisco:
         self._resetear_tracker_ultralytics()
         self.id_fijado: Optional[int] = None
         self.alto_ema: Optional[float] = None
-        self.ultima_pos: Optional[tuple[int, int]] = None
+        self.ultima_pos: Optional[tuple[float, float]] = None
         self.vel_px: tuple[float, float] = (0.0, 0.0)
         self.frames_sin_deteccion: int = 0
         self._altos_semilla: deque = deque(maxlen=self.cfg.frames_semilla_escala)
@@ -60,8 +60,25 @@ class RastreadorDisco:
         self.total_frames_trackeados: int = 0
         self.coexisting_ids: dict[int, int] = {}
         self.borde_salida: Optional[str] = None
-        self.pos_salida: Optional[tuple[int, int]] = None
+        self.pos_salida: Optional[tuple[float, float]] = None
         self._frame_count: int = 0
+        self._t_actual: Optional[float] = None
+        self._t_ultima_deteccion: Optional[float] = None
+        self._t_ultimo_frame: Optional[float] = None
+        self._id_pendiente: Optional[int] = None
+        self._confirmaciones_id = 0
+
+    @property
+    def escala_sembrada(self) -> bool:
+        """Indica si la escala px->m ya fue fijada mediante la mediana inicial de frames semilla."""
+        return self._escala_sembrada
+
+    @property
+    def m_por_px_estable(self) -> Optional[float]:
+        """Factor de conversión estabilizado (metros por píxel)."""
+        if self.alto_ema and self.alto_ema > 0:
+            return float(self.cfg.diametro_disco_m / self.alto_ema)
+        return None
 
     # --------------------------------------------------------------
     def _perder(self) -> None:
@@ -77,13 +94,17 @@ class RastreadorDisco:
     ) -> float:
         """Escala px->m estable. Congela actualizaciones si la caja está excesivamente recortada
         o si hay motion blur por velocidad alta."""
-        if demasiado_recortada and self.alto_ema is not None:
+        if (en_borde or demasiado_recortada) and self.alto_ema is not None:
             return self.alto_ema
 
+        if not math.isfinite(alto_detectado) or alto_detectado <= 0:
+            raise ValueError("El diámetro detectado debe ser positivo y finito")
         if not self._escala_sembrada:
             self._altos_semilla.append(alto_detectado)
             self.alto_ema = float(np.median(self._altos_semilla))
-            if len(self._altos_semilla) >= self.cfg.frames_semilla_escala:
+            dispersion = float(np.median(np.abs(np.asarray(self._altos_semilla) - self.alto_ema)))
+            if (len(self._altos_semilla) >= self.cfg.frames_semilla_escala
+                    and 1.4826 * dispersion / self.alto_ema <= self.cfg.dispersion_max_escala):
                 self._escala_sembrada = True
                 self.ancla_confirmada = True
                 logger.info(
@@ -92,25 +113,13 @@ class RastreadorDisco:
                 )
             return self.alto_ema
 
-        if en_borde:
-            return self.alto_ema
-
-        vel_mag = math.hypot(self.vel_px[0], self.vel_px[1])
-        if vel_mag > 3.0:
-            return self.alto_ema
-
-        desvio = abs(alto_detectado - self.alto_ema) / max(self.alto_ema, 1e-6)
-        if desvio > self.cfg.salto_max_escala:
-            return self.alto_ema
-
-        a = self.cfg.ema_alto_caja
-        self.alto_ema = self.alto_ema * (1.0 - a) + alto_detectado * a
+        # Una sola escala física por serie: el tamaño de la caja no es movimiento.
         return self.alto_ema
 
     # --------------------------------------------------------------
     def _compensar_caja_borde(
         self, caja: np.ndarray, ancho_img: int, alto_img: int
-    ) -> tuple[int, int, float, bool, bool, Optional[str]]:
+    ) -> tuple[float, float, float, bool, bool, Optional[str]]:
         """Reconstruye el centro real (cx, cy) y el diámetro estimado ANTES de evaluar
         el tracking cuando el disco se sale parcialmente por los bordes del encuadre."""
         x_min, y_min, x_max, y_max = map(float, caja)
@@ -162,15 +171,15 @@ class RastreadorDisco:
 
             tam_ef = max(tam_ef, self.alto_ema if not demasiado_recortada else tam_ef)
 
-        return int(round(cx)), int(round(cy)), float(tam_ef), en_borde, demasiado_recortada, lado_borde
+        return float(cx), float(cy), float(tam_ef), en_borde, demasiado_recortada, lado_borde
 
     # --------------------------------------------------------------
     def _es_candidato_fisicamente_valido(
-        self, cx: int, cy: int, tam_ef: float, en_borde: bool, demasiado_recortada: bool,
+        self, cx: float, cy: float, tam_ef: float, en_borde: bool, demasiado_recortada: bool,
         ancho_img: int = 1920, alto_img: int = 1080
     ) -> bool:
         """Verifica que la caja candidata no sea un salto a otro disco del gimnasio."""
-        if demasiado_recortada or tam_ef <= 0:
+        if not all(math.isfinite(z) for z in (cx, cy, tam_ef)) or demasiado_recortada or tam_ef <= 0:
             return False
 
         if self.x_ancla is not None:
@@ -184,6 +193,13 @@ class RastreadorDisco:
 
         if self.ultima_pos is None or self.alto_ema is None or self.alto_ema <= 0:
             return True
+
+        if self._t_actual is not None and self._t_ultima_deteccion is not None:
+            dt = self._t_actual - self._t_ultima_deteccion
+            escala = self.cfg.diametro_disco_m / self.alto_ema
+            distancia_m = math.hypot(cx - self.ultima_pos[0], cy - self.ultima_pos[1]) * escala
+            if dt <= 0 or distancia_m > self.cfg.vel_max_valida * dt + 2.0 * escala:
+                return False
 
         err_tam = abs(tam_ef - self.alto_ema) / self.alto_ema
         if not en_borde and err_tam > self.cfg.salto_max_escala:
@@ -211,7 +227,7 @@ class RastreadorDisco:
 
         dt_frames = max(1, self.frames_sin_deteccion + 1)
         salto_max_px = self.alto_ema * self.cfg.max_salto_frame_frac * min(dt_frames, 4)
-        if not self.salio_por_borde and dt_frames <= 4:
+        if not self.salio_por_borde:
             dist_real = math.hypot(cx - self.ultima_pos[0], cy - self.ultima_pos[1])
             if dist_real > salto_max_px:
                 return False
@@ -219,7 +235,12 @@ class RastreadorDisco:
         return True
 
     # --------------------------------------------------------------
-    def procesar(self, frame: np.ndarray) -> Optional[Deteccion]:
+    def procesar(self, frame: np.ndarray, t: Optional[float] = None) -> Optional[Deteccion]:
+        if t is not None:
+            if not math.isfinite(t) or (self._t_ultimo_frame is not None and t <= self._t_ultimo_frame):
+                return None
+            self._t_ultimo_frame = float(t)
+        self._t_actual = t
         alto_img, ancho_img = frame.shape[:2]
         self._frame_count += 1
 
@@ -242,6 +263,10 @@ class RastreadorDisco:
                 verbose=False,
             )
         except Exception as e:
+            # La confirmación exige observaciones consecutivas, también cuando
+            # hay fallos de inferencia entre dos candidatos con el mismo ID.
+            self._id_pendiente = None
+            self._confirmaciones_id = 0
             self._fallos_yolo_seguidos += 1
             if self._fallos_yolo_seguidos >= 15 and not self._aviso_yolo_emitido:
                 self._aviso_yolo_emitido = True
@@ -255,12 +280,14 @@ class RastreadorDisco:
             return None
         self._fallos_yolo_seguidos = 0
 
-        if pred[0].boxes.id is None:
+        if not pred or pred[0].boxes is None or pred[0].boxes.id is None:
+            self._id_pendiente = None
+            self._confirmaciones_id = 0
             self._perder()
             return None
 
         cajas = pred[0].boxes.xyxy.cpu().numpy()
-        ids = pred[0].boxes.id.cpu().numpy().astype(int)
+        ids = pred[0].boxes.id.cpu().numpy()  # validar finitud antes de convertir a int
 
         seleccion = self._seleccionar_caja(cajas, ids, ancho_img, alto_img)
         if seleccion is None:
@@ -294,6 +321,7 @@ class RastreadorDisco:
 
         self.x_ancla = float(cx) if self.x_ancla is None else (self.x_ancla * 0.92 + cx * 0.08)
         self.ultima_pos = (cx, cy)
+        self._t_ultima_deteccion = t
         self.salio_por_borde = en_borde
         if en_borde:
             self.borde_salida = lado_borde
@@ -305,25 +333,31 @@ class RastreadorDisco:
         self.frames_sin_deteccion = 0
 
         return Deteccion(
-            cx, cy, float(x_min), float(y_min), float(x_max), float(y_max), alto_estable, m_por_px
+            float(cx), float(cy), float(x_min), float(y_min), float(x_max), float(y_max), alto_estable, m_por_px,
+            valida_metricas=not en_borde, escala_calibrada=self.escala_sembrada,
         )
 
     # --------------------------------------------------------------
     def _seleccionar_caja(
         self, cajas: np.ndarray, ids: np.ndarray, ancho_img: int, alto_img: int
-    ) -> Optional[tuple[np.ndarray, int, int, float, bool, bool, Optional[str]]]:
+    ) -> Optional[tuple[np.ndarray, float, float, float, bool, bool, Optional[str]]]:
         if len(cajas) == 0:
+            self._id_pendiente = None
+            self._confirmaciones_id = 0
             return None
 
         candidatos = []
         for idx, (caja, id_c) in enumerate(zip(cajas, ids)):
+            if (not np.all(np.isfinite(caja)) or caja[2] <= caja[0]
+                    or caja[3] <= caja[1] or not np.isfinite(id_c)):
+                continue
             cx, cy, tam_ef, en_borde, rec_extremo, lado_borde = self._compensar_caja_borde(
                 caja, ancho_img, alto_img
             )
             candidatos.append((idx, int(id_c), caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde))
 
         if self.id_fijado is not None and self.id_fijado in ids:
-            for other_id in ids:
+            for other_id in ids[np.isfinite(ids)]:
                 if other_id != self.id_fijado:
                     self.coexisting_ids[int(other_id)] = self._frame_count
 
@@ -334,6 +368,8 @@ class RastreadorDisco:
                     if self._es_candidato_fisicamente_valido(
                         cx, cy, tam_ef, en_borde, rec_extremo, ancho_img, alto_img
                     ):
+                        self._id_pendiente = None
+                        self._confirmaciones_id = 0
                         return caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde
                     else:
                         logger.debug(
@@ -349,8 +385,8 @@ class RastreadorDisco:
             else:
                 amort = 0.75 ** min(self.frames_sin_deteccion, 8)
                 pos_predicha = (
-                    self.ultima_pos[0] + self.vel_px[0] * min(self.frames_sin_deteccion, 4) * amort,
-                    self.ultima_pos[1] + self.vel_px[1] * min(self.frames_sin_deteccion, 4) * amort,
+                    self.ultima_pos[0] + self.vel_px[0] * min(self.frames_sin_deteccion + 1, 4) * amort,
+                    self.ultima_pos[1] + self.vel_px[1] * min(self.frames_sin_deteccion + 1, 4) * amort,
                 )
 
             base_r = (
@@ -366,6 +402,7 @@ class RastreadorDisco:
 
             mejor_cand = None
             mejor_score = float("inf")
+            segundo_score = float("inf")
 
             for idx, id_c, caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde in candidatos:
                 if not self._es_candidato_fisicamente_valido(
@@ -374,8 +411,7 @@ class RastreadorDisco:
                     continue
 
                 if id_c != self.id_fijado:
-                    last_seen_together = self.coexisting_ids.get(id_c, -9999)
-                    if (self._frame_count - last_seen_together) < 90:
+                    if id_c in self.coexisting_ids:
                         continue
 
                 dx = cx - pos_predicha[0]
@@ -388,19 +424,37 @@ class RastreadorDisco:
                         err_tam = abs(tam_ef - self.alto_ema) / self.alto_ema
                         dist_anisotropica *= (1.0 + 2.5 * err_tam)
                     if dist_anisotropica < mejor_score:
+                        segundo_score = mejor_score
                         mejor_score = dist_anisotropica
                         mejor_cand = (id_c, caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde, dist_euclidea)
+                    else:
+                        segundo_score = min(segundo_score, dist_anisotropica)
 
             if mejor_cand is not None:
                 id_c, caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde, dist_e = mejor_cand
                 if id_c != self.id_fijado:
+                    # No elegir arbitrariamente entre dos candidatos casi equivalentes.
+                    if segundo_score - mejor_score < max(2.0, (self.alto_ema or 1.0) * 0.1):
+                        self._id_pendiente = None
+                        self._confirmaciones_id = 0
+                        return None
+                    self._confirmaciones_id = self._confirmaciones_id + 1 if self._id_pendiente == id_c else 1
+                    self._id_pendiente = id_c
+                    if self._confirmaciones_id < self.cfg.frames_confirmar_reenganche:
+                        return None
+                    if not self.escala_sembrada:
+                        self._altos_semilla.clear()
                     logger.info(
                         f"Re-enganche cinemático seguro a ID {id_c} "
                         f"(dist {dist_e:.0f}px, radio máx {radio_max:.0f}px)"
                     )
                 self.id_fijado = id_c
+                self._id_pendiente = None
+                self._confirmaciones_id = 0
                 return caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde
 
+            self._id_pendiente = None
+            self._confirmaciones_id = 0
             if self.ancla_confirmada or self.frames_sin_deteccion < self.cfg.frames_para_soltar_id:
                 return None
 
@@ -411,13 +465,16 @@ class RastreadorDisco:
             self.id_fijado = None
             self.ultima_pos = None
             self.vel_px = (0.0, 0.0)
+            self.alto_ema = None
+            self.x_ancla = None
+            self._altos_semilla.clear()
 
         # 3) Fijación inicial por puntuación (setup)
         linea_suelo = alto_img * self.cfg.frac_linea_suelo
         mejor_tuple = None
         mejor_score = 0.0
         for idx, id_c, caja, cx, cy, tam_ef, en_borde, rec_extremo, lado_borde in candidatos:
-            if rec_extremo:
+            if rec_extremo or en_borde:
                 continue
 
             if self.x_ancla is not None:

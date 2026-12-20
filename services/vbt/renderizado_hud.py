@@ -119,10 +119,45 @@ def _panel(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int,
 def _txt(frame: np.ndarray, text: str, pos: tuple[int, int], scale: float = 0.5,
          color: Optional[tuple] = None, thickness: int = 1,
          shadow: bool = True, font: int = _FONT) -> None:
-    """Texto anti-aliased con sombra suave para legibilidad."""
+    """Texto anti-aliased con supermuestreo local (2x + INTER_AREA) para máxima nitidez
+    y eliminación de artefactos en bordes cromáticos puros."""
+    if not text:
+        return
     color = color or _HUB["white"]
     sc = scale * frame.shape[0] / 1080.0
     th = max(1, _s(frame, thickness))
+
+    # Supermuestreo local al doble de resolución (2x) para escalas pequeñas y medianas (<= 0.85)
+    # erradica el emborronamiento y artefactos de submuestreo de color 4:2:0
+    if sc <= 0.85:
+        (tw, thh), baseline = cv2.getTextSize(text, font, sc, th)
+        off = _s(frame, 2) if shadow else 0
+        pad = max(4, _s(frame, 6))
+        x, y = pos
+        x1 = max(0, x - pad)
+        y1 = max(0, y - thh - pad)
+        x2 = min(frame.shape[1], x + tw + off + pad)
+        y2 = min(frame.shape[0], y + baseline + off + pad)
+
+        w = x2 - x1
+        h = y2 - y1
+        if w > 0 and h > 0:
+            roi = frame[y1:y2, x1:x2]
+            roi_2x = cv2.resize(roi, (w * 2, h * 2), interpolation=cv2.INTER_LINEAR)
+            rx_2x = (x - x1) * 2
+            ry_2x = (y - y1) * 2
+            sc_2x = sc * 2.0
+            th_2x = th * 2
+
+            if shadow:
+                off_2x = off * 2
+                cv2.putText(roi_2x, text, (rx_2x + off_2x, ry_2x + off_2x),
+                            font, sc_2x, _HUB["shadow"], th_2x + 2, cv2.LINE_AA)
+            cv2.putText(roi_2x, text, (rx_2x, ry_2x), font, sc_2x, color, th_2x, cv2.LINE_AA)
+
+            frame[y1:y2, x1:x2] = cv2.resize(roi_2x, (w, h), interpolation=cv2.INTER_AREA)
+            return
+
     if shadow:
         off = _s(frame, 2)
         cv2.putText(frame, text, (pos[0] + off, pos[1] + off),
@@ -286,10 +321,10 @@ def _trail(frame: np.ndarray, puntos: list, velocidades: Optional[list] = None, 
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     max_th = _s(frame, 6)
-    rx1 = max(0, int(min(xs)) - max_th - 4)
-    ry1 = max(0, int(min(ys)) - max_th - 4)
-    rx2 = min(W, int(max(xs)) + max_th + 4)
-    ry2 = min(H, int(max(ys)) + max_th + 4)
+    rx1 = max(0, int(round(min(xs))) - max_th - 4)
+    ry1 = max(0, int(round(min(ys))) - max_th - 4)
+    rx2 = min(W, int(round(max(xs))) + max_th + 4)
+    ry2 = min(H, int(round(max(ys))) + max_th + 4)
     if rx2 <= rx1 or ry2 <= ry1:
         return
 
@@ -300,12 +335,12 @@ def _trail(frame: np.ndarray, puntos: list, velocidades: Optional[list] = None, 
         col = _color_por_velocidad(vels[i])
         col = tuple(int(c * (0.35 + 0.65 * t)) for c in col)
         th = max(1, int(_s(frame, 6) * t))
-        p1 = (int(pts[i - 1][0]) - rx1, int(pts[i - 1][1]) - ry1)
-        p2 = (int(pts[i][0]) - rx1, int(pts[i][1]) - ry1)
+        p1 = (int(round(pts[i - 1][0])) - rx1, int(round(pts[i - 1][1])) - ry1)
+        p2 = (int(round(pts[i][0])) - rx1, int(round(pts[i][1])) - ry1)
         cv2.line(overlay_roi, p1, p2, col, th, cv2.LINE_AA)
     cv2.addWeighted(overlay_roi, 0.75, roi, 0.25, 0, roi)
 
-    cx, cy = map(int, pts[-1])
+    cx, cy = int(round(pts[-1][0])), int(round(pts[-1][1]))
     gr = _s(frame, 12)
     gx1, gy1 = max(0, cx - gr), max(0, cy - gr)
     gx2, gy2 = min(W, cx + gr), min(H, cy + gr)
@@ -433,6 +468,89 @@ def render_hud(frame: np.ndarray, *, reps: int = 0, fase: str = "reposo", veloci
     _render_watermark_pill(frame, text="AbiSchulz")
 
 
+# ==============================================================================
+# CACHÉ DE PLANTILLA BASE ESTÁTICA DEL PANEL HUD
+# ==============================================================================
+_CACHE_PLANTILLA_HUD: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _obtener_plantilla_estatica_panel(
+    frame: np.ndarray,
+    PW: int,
+    PH: int,
+    nombre_ejercicio: Optional[str] = None,
+    carga_kg: Optional[float] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Genera o recupera de caché la plantilla base estática del panel HUD a 2x de resolución
+    reducida con INTER_AREA para bordes ultra-nítidos sin redibujado de primitivas invariantes."""
+    key = (frame.shape[0], PW, PH, str(nombre_ejercicio), str(carga_kg))
+    if key in _CACHE_PLANTILLA_HUD:
+        return _CACHE_PLANTILLA_HUD[key]
+
+    W2, H2 = PW * 2, PH * 2
+    overlay2 = np.zeros((H2, W2, 3), dtype=np.uint8)
+    mask2 = np.zeros((H2, W2), dtype=np.uint8)
+
+    def _draw_txt2(text: str, pos2: tuple[int, int], scale: float,
+                   color: tuple, thickness: int = 1, shadow: bool = True, font: int = _FONT):
+        sc2 = scale * frame.shape[0] / 1080.0 * 2.0
+        th2 = max(1, _s(frame, thickness) * 2)
+        if shadow:
+            off2 = _s(frame, 2) * 2
+            cv2.putText(overlay2, text, (pos2[0] + off2, pos2[1] + off2),
+                        font, sc2, _HUB["shadow"], th2 + 2, cv2.LINE_AA)
+            cv2.putText(mask2, text, (pos2[0] + off2, pos2[1] + off2),
+                        font, sc2, 255, th2 + 2, cv2.LINE_AA)
+        cv2.putText(overlay2, text, pos2, font, sc2, color, th2, cv2.LINE_AA)
+        cv2.putText(mask2, text, pos2, font, sc2, 255, th2, cv2.LINE_AA)
+
+    # 1. Branding superior
+    _draw_txt2("IRON PROGRESS", (_s(frame, 18) * 2, _s(frame, 22) * 2),
+               scale=0.42, color=_HUB["accent"], shadow=True, thickness=1)
+
+    # 2. Nombre de ejercicio y carga
+    txt_ej = ""
+    if nombre_ejercicio and str(nombre_ejercicio).strip() and str(nombre_ejercicio).strip().lower() not in ("ejercicio no especificado", "movimiento libre", "no_reconocido"):
+        txt_ej = str(nombre_ejercicio).strip().upper()
+        if carga_kg and float(carga_kg) > 0:
+            txt_ej += f" · {float(carga_kg):g} KG"
+    elif carga_kg and float(carga_kg) > 0:
+        txt_ej = f"{float(carga_kg):g} KG"
+    else:
+        txt_ej = "VBT TRACKER"
+
+    scale_ej = 0.44
+    max_w_ej = PW - _s(frame, 36)
+    (tw_ej, _), _ = cv2.getTextSize(txt_ej, _FONT_UI, scale_ej * frame.shape[0] / 1080.0, 1)
+    if tw_ej > max_w_ej and tw_ej > 0:
+        scale_ej = max(0.28, scale_ej * (max_w_ej / tw_ej))
+
+    _draw_txt2(txt_ej, (_s(frame, 18) * 2, _s(frame, 38) * 2),
+               scale=scale_ej, color=_HUB["white"], shadow=True, thickness=1, font=_FONT_UI)
+
+    # 3. Separador tras ejercicio (y=46)
+    y46 = _s(frame, 46) * 2
+    cv2.line(overlay2, (_s(frame, 12) * 2, y46), (W2 - _s(frame, 12) * 2, y46), _HUB["sep"], 2, cv2.LINE_AA)
+    cv2.line(mask2, (_s(frame, 12) * 2, y46), (W2 - _s(frame, 12) * 2, y46), 255, 2, cv2.LINE_AA)
+
+    # 4. Etiqueta "REPETICIONES" (y=58)
+    _draw_txt2("REPETICIONES", (_s(frame, 18) * 2, _s(frame, 58) * 2),
+               scale=0.34, color=_HUB["muted"], shadow=False)
+
+    # 5. Separadores estáticos para las secciones inferiores (y=132, 172, 236)
+    for y_nom in (132, 172, 236):
+        y_pos = _s(frame, y_nom) * 2
+        cv2.line(overlay2, (_s(frame, 12) * 2, y_pos), (W2 - _s(frame, 12) * 2, y_pos), _HUB["sep"], 2, cv2.LINE_AA)
+        cv2.line(mask2, (_s(frame, 12) * 2, y_pos), (W2 - _s(frame, 12) * 2, y_pos), 255, 2, cv2.LINE_AA)
+
+    overlay1 = cv2.resize(overlay2, (PW, PH), interpolation=cv2.INTER_AREA)
+    mask1 = cv2.resize(mask2, (PW, PH), interpolation=cv2.INTER_AREA)
+    _, mask_bin = cv2.threshold(mask1, 10, 255, cv2.THRESH_BINARY)
+
+    _CACHE_PLANTILLA_HUD[key] = (overlay1, mask_bin)
+    return overlay1, mask_bin
+
+
 def renderizar_frame(frame: np.ndarray, det: Optional[Deteccion], trayectoria: deque,
                      v_inst: float, reps: int, fase: str,
                      registro: list, vl_actual: Optional[float],
@@ -446,20 +564,23 @@ def renderizar_frame(frame: np.ndarray, det: Optional[Deteccion], trayectoria: d
         t = j / n
         col = (0, int(140 + 100 * t), int(190 + 65 * t))
         grosor = max(1, _s(frame, 2 if t > 0.6 else 1))
-        cv2.line(frame, trayectoria[j - 1], trayectoria[j], col, grosor, cv2.LINE_AA)
+        pt1 = (int(round(trayectoria[j - 1][0])), int(round(trayectoria[j - 1][1])))
+        pt2 = (int(round(trayectoria[j][0])), int(round(trayectoria[j][1])))
+        cv2.line(frame, pt1, pt2, col, grosor, cv2.LINE_AA)
 
     if det is not None:
-        bx1, by1 = int(det.x_min), int(det.y_min)
-        bx2, by2 = int(det.x_max), int(det.y_max)
+        bx1, by1 = int(round(det.x_min)), int(round(det.y_min))
+        bx2, by2 = int(round(det.x_max)), int(round(det.y_max))
+        dcx, dcy = int(round(det.cx)), int(round(det.cy))
 
         _corners(frame, bx1, by1, bx2, by2, _HUB["accent"])
-        cv2.circle(frame, (det.cx, det.cy), _s(frame, 4), _HUB["accent"], -1, cv2.LINE_AA)
-        cv2.circle(frame, (det.cx, det.cy), _s(frame, 8), _HUB["accent"], 1, cv2.LINE_AA)
+        cv2.circle(frame, (dcx, dcy), _s(frame, 4), _HUB["accent"], -1, cv2.LINE_AA)
+        cv2.circle(frame, (dcx, dcy), _s(frame, 8), _HUB["accent"], 1, cv2.LINE_AA)
 
         vel = abs(v_inst)
         col_vel = _color_por_velocidad(vel)
         _txt(frame, f"{vel:.2f} m/s",
-             (det.cx + _s(frame, 45), det.cy + _s(frame, 6)),
+             (dcx + _s(frame, 45), dcy + _s(frame, 6)),
              scale=0.65, color=col_vel, shadow=True)
 
     PX = _s(frame, 20)
@@ -474,39 +595,17 @@ def renderizar_frame(frame: np.ndarray, det: Optional[Deteccion], trayectoria: d
     _panel(frame, PX, PY, PX + PW, PY + PH, alpha=0.76, radius=12, accent_top=True)
     cv2.line(frame, (PX + _s(frame, 10), PY + PH), (PX + PW - _s(frame, 10), PY + PH), _HUB["sep"], _s(frame, 1), cv2.LINE_AA)
 
-    _txt(frame, "IRON PROGRESS", (PX + _s(frame, 18), PY + _s(frame, 22)),
-         scale=0.42, color=_HUB["accent"], shadow=True, thickness=1)
+    # Aplicar plantilla base estática cacheada (supermuestreada a 2x e invariante entre cuadros)
+    overlay_static, mask_static = _obtener_plantilla_estatica_panel(
+        frame, PW, PH, nombre_ejercicio, carga_kg
+    )
+    roi_panel = frame[PY:PY + PH, PX:PX + PW]
+    cv2.copyTo(overlay_static, mask_static, roi_panel)
 
-    txt_ej = ""
-    if nombre_ejercicio and str(nombre_ejercicio).strip() and str(nombre_ejercicio).strip().lower() not in ("ejercicio no especificado", "movimiento libre", "no_reconocido"):
-        txt_ej = str(nombre_ejercicio).strip().upper()
-        if carga_kg and float(carga_kg) > 0:
-            txt_ej += f" · {float(carga_kg):g} KG"
-    elif carga_kg and float(carga_kg) > 0:
-        txt_ej = f"{float(carga_kg):g} KG"
-    else:
-        txt_ej = "VBT TRACKER"
-
-    scale_ej = 0.44
-    max_w_ej = PW - _s(frame, 36)
-    (tw_ej, _), _ = cv2.getTextSize(txt_ej, _FONT_UI, scale_ej, 1)
-    if tw_ej > max_w_ej and tw_ej > 0:
-        scale_ej = max(0.28, scale_ej * (max_w_ej / tw_ej))
-
-    _txt(frame, txt_ej, (PX + _s(frame, 18), PY + _s(frame, 38)),
-         scale=scale_ej, color=_HUB["white"], shadow=True, thickness=1, font=_FONT_UI)
-
-    cv2.line(frame, (PX + _s(frame, 12), PY + _s(frame, 46)), (PX + PW - _s(frame, 12), PY + _s(frame, 46)), _HUB["sep"], _s(frame, 1), cv2.LINE_AA)
-
-    _txt(frame, "REPETICIONES", (PX + _s(frame, 18), PY + _s(frame, 58)),
-         scale=0.34, color=_HUB["muted"])
     _txt(frame, str(reps), (PX + _s(frame, 16), PY + _s(frame, 122)),
          scale=2.5, color=_HUB["green"], thickness=2, shadow=True)
 
-    cv2.line(frame, (PX + _s(frame, 12), PY + _s(frame, 132)), (PX + PW - _s(frame, 12), PY + _s(frame, 132)), _HUB["sep"], _s(frame, 1), cv2.LINE_AA)
-
     _fase_pill(frame, fase, PX + _s(frame, 18), PY + _s(frame, 157), scale=0.46)
-    cv2.line(frame, (PX + _s(frame, 12), PY + _s(frame, 172)), (PX + PW - _s(frame, 12), PY + _s(frame, 172)), _HUB["sep"], _s(frame, 1), cv2.LINE_AA)
 
     if registro:
         v_last = registro[-1].v_avg
@@ -514,8 +613,6 @@ def renderizar_frame(frame: np.ndarray, det: Optional[Deteccion], trayectoria: d
         _metric(frame, "Ultima rep", f"{v_last:.2f} m/s",
                 PX + _s(frame, 18), PY + _s(frame, 190), vcolor=col_last)
         _bar(frame, PX + _s(frame, 18), PY + _s(frame, 220), PW - _s(frame, 36), _s(frame, 6), v_last / 1.5, col_last)
-
-    cv2.line(frame, (PX + _s(frame, 12), PY + _s(frame, 236)), (PX + PW - _s(frame, 12), PY + _s(frame, 236)), _HUB["sep"], _s(frame, 1), cv2.LINE_AA)
 
     if vl_actual is not None:
         if vl_actual < 20:

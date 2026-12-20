@@ -22,6 +22,7 @@ from services.vbt.perfiles_biomecanicos import (
     estimar_reps_restantes,
     _recalcular_vl_por_rep,
     _json_safe,
+    resumir_control_intraserie,
 )
 
 
@@ -97,7 +98,7 @@ def analizar_serie(registro: list, perfil: PerfilEjercicio,
 
     def _rep_corte(umbral: float) -> Optional[int]:
         for r in registro:
-            if r.vl_pct >= umbral:
+            if r.vl_pct is not None and r.vl_pct >= umbral:
                 return r.rep
         return None
     cortes = {"vl10": _rep_corte(10), "vl20": _rep_corte(20), "vl30": _rep_corte(30)}
@@ -147,11 +148,14 @@ def analizar_serie(registro: list, perfil: PerfilEjercicio,
     if i_best != 0:
         insights.append(
             f"Tu rep más rápida fue la {registro[i_best].rep} ({v_best:.2f} m/s), "
-            f"no la 1ª ({v_first:.2f}): saliste 'frío' de inicio; el Velocity Loss "
-            f"se mide desde la rep {registro[i_best].rep}.")
+            f"la 1ª fue de {v_first:.2f}. El Velocity Loss de cada rep usa "
+            f"la mejor repetición comparable observada hasta ese momento.")
 
     if vl is not None:
         insights.append(f"Velocity Loss de {vl:.1f}% → {estimulo}.")
+    if any(not r.comparable_vl for r in registro):
+        insights.append("Hay repeticiones sin VL interpretable por ROM o cobertura no comparables; "
+                        "no se usan para fijar la referencia de fatiga ni los cortes de volumen.")
 
     if caida and caida["delta_pct"] >= 3:
         insights.append(
@@ -209,6 +213,7 @@ def analizar_serie(registro: list, perfil: PerfilEjercicio,
 
     return _json_safe({
         "reps": n,
+        "control_intraserie": resumir_control_intraserie(registro, carga_kg),
         "v_mejor": round(v_best, 3), "rep_mas_rapida": registro[i_best].rep,
         "v_primera": round(v_first, 3), "v_ultima": round(v_last, 3),
         "vl_pct": vl, "estimulo": estimulo,
@@ -346,14 +351,33 @@ def _construir_recomendacion(vl, reps_rest, carga_kg, v_first, perfil, nivel,
 def _lineas_por_rep(registro: list) -> list:
     lineas = []
     for r in registro:
+        vl_txt = f"{r.vl_pct:.0f}%" if r.vl_pct is not None else "N/D (no comparable)"
         extra = (f" · trans {int(r.t_amortiguacion_s * 1000)}ms"
                  if r.t_amortiguacion_s is not None else "")
         if getattr(r, "sticking_s", 0.0) >= 0.3:
             extra += f" · clavada {r.sticking_s:.1f}s"
+        if getattr(r, "sticking_punto_rom_pct", None) is not None:
+            extra += f" · valle al {r.sticking_punto_rom_pct:.0f}% del ROM"
         lineas.append(
-            f"R{r.rep}: {r.v_avg:.2f} m/s (pico {r.v_peak:.2f}) · "
+            f"R{r.rep}: {r.v_avg:.2f} m/s (pico {r.v_peak:.2f}, MPV {r.mpv:.2f}) · "
             f"ROM {r.rom_cm:.0f}cm · sube {r.tiempo_s:.2f}s · "
-            f"baja {r.t_excentrica_s:.2f}s{extra} · VL {r.vl_pct:.0f}%")
+            f"baja {r.t_excentrica_s:.2f}s{extra} · VL {vl_txt}")
+    return lineas
+
+
+def _lineas_control_volumen(analisis: dict) -> list[str]:
+    c = analisis.get("control_intraserie") or {}
+    lineas = []
+    descartes = analisis.get("descartes") or []
+    if descartes:
+        lineas.append(f"Se descartaron {len(descartes)} segmentos sin medición fiable. "
+                      "El volumen y las métricas corresponden sólo a las repeticiones aceptadas.")
+    if c.get("tonelaje_kg") is not None:
+        lineas.append(f"Volumen registrado: {c['tonelaje_kg']:g} kg · "
+                      f"tiempo concéntrico acumulado {c['tiempo_concentrico_total_s']:.1f} s.")
+    if c.get("rep_umbral") is not None:
+        lineas.append(f"Umbral configurado de {c['umbral_vl_pct']:g}% VL alcanzado en R{c['rep_umbral']}; "
+                      f"{c['reps_despues_umbral']} rep(s) registradas después del cruce.")
     return lineas
 
 
@@ -375,6 +399,7 @@ def _construir_reporte_tecnico(ejercicio: str, registro: list, analisis: dict,
         L.append(f"Fatiga (VL): *{a['vl_pct']:.1f}%* → {a['estimulo']}")
     if a.get("reps_restantes"):
         L.append(f"Reps que quedaban en reserva: *{a['reps_restantes']['texto']}*")
+    L += _lineas_control_volumen(a)
 
     L += ["", "*POR REPETICIÓN*"]
     lineas_reps = _lineas_por_rep(registro)
@@ -456,7 +481,9 @@ def _construir_reporte_whatsapp(ejercicio: str, registro: list, analisis: dict,
     ]
 
     L.append("*Resumen de la serie*")
-    if vl is None:
+    if vl is None and n > 1:
+        L.append("Pérdida de velocidad no interpretable: falta una comparación válida entre repeticiones.")
+    elif vl is None:
         rir_v = a.get("rir_velocidad")
         if rir_v is not None and rir_v <= 1:
             lectura = "fue un intento casi máximo: poquísimo margen de fallo"
@@ -466,14 +493,15 @@ def _construir_reporte_whatsapp(ejercicio: str, registro: list, analisis: dict,
             lectura = "salió fluida y explosiva, con bastante margen"
         L.append(f"Repetición única a {a['v_mejor']:.2f} m/s: {lectura}.")
     elif vl < 10:
-        L.append(f"Serie muy fresca: apenas perdiste velocidad ({vl:.0f}% VL). Terminaste con mucha reserva.")
+        L.append(f"Pérdida de velocidad baja ({vl:.0f}% VL) respecto a tu mejor repetición comparable.")
     elif vl < 20:
-        L.append(f"Serie sólida y controlada ({vl:.0f}% VL): fatiga óptima para estimular fuerza sin sobrecargar el SNC.")
+        L.append(f"La velocidad descendió {vl:.0f}% respecto a tu mejor repetición comparable.")
     elif vl < 30:
-        L.append(f"Serie exigente ({vl:.0f}% VL): alto estímulo de hipertrofia con fatiga acumulada notable.")
+        L.append(f"Pérdida de velocidad de {vl:.0f}% VL; compárala con el umbral previsto para esta serie.")
     else:
-        L.append(f"Serie al límite ({vl:.0f}% VL): cercana al fallo muscular. Requiere 48-72 h de recuperación.")
+        L.append(f"Pérdida de velocidad alta ({vl:.0f}% VL). Este valor por sí solo no confirma fallo muscular.")
 
+    L += _lineas_control_volumen(a)
     L += ["", "*Detalle por repetición*"]
     i_best = a.get("rep_mas_rapida")
     lineas_reps = []
@@ -481,6 +509,8 @@ def _construir_reporte_whatsapp(ejercicio: str, registro: list, analisis: dict,
         pico_txt = f" (pico {r.v_peak:.2f} m/s)" if hasattr(r, "v_peak") and r.v_peak else ""
         if len(registro) == 1:
             lineas_reps.append(f"R{r.rep}: {r.v_avg:.2f} m/s{pico_txt}")
+        elif r.vl_pct is None:
+            lineas_reps.append(f"R{r.rep}: {r.v_avg:.2f} m/s{pico_txt} (VL no comparable)")
         elif r.rep == i_best:
             lineas_reps.append(f"R{r.rep} {_semaforo_vl(0)} {r.v_avg:.2f} m/s{pico_txt} — mejor rep")
         else:
@@ -575,7 +605,8 @@ def _construir_reporte_whatsapp(ejercicio: str, registro: list, analisis: dict,
 
 
 def _generar_autopsia_vbt(totales: int, con_disco: int, fase: str,
-                          max_descenso: float, max_vel: float) -> str:
+                          max_descenso: float, max_vel: float,
+                          descartes: Optional[list] = None) -> str:
     cobertura = (100.0 * con_disco / totales) if totales else 0.0
     consejo = ""
 
@@ -585,6 +616,24 @@ def _generar_autopsia_vbt(totales: int, con_disco: int, fase: str,
         razon = "YOLO no detectó el disco en ningún momento."
         consejo = ("Graba de lado, con el disco COMPLETO dentro del encuadre "
                    "y sin que el cuerpo lo tape.")
+    elif descartes:
+        motivos = {
+            "hueco_seguimiento": "pérdida de seguimiento durante el movimiento",
+            "posicion_reconstruida": "disco recortado en un borde del encuadre",
+            "escala_no_calibrada": "calibración de escala incompleta",
+            "tiempo_no_fiable": "tiempos de video no fiables",
+            "tiempo_no_monotono": "tiempos duplicados o fuera de orden",
+            "final_no_observado": "final de la subida no observado con suficiente estabilidad",
+            "cobertura_insuficiente": "muestras insuficientes durante la subida",
+            "muestras_insuficientes": "muestras insuficientes o no válidas",
+            "salto_posicion": "salto discontinuo de posición",
+            "cinematica_no_valida": "señal cinemática no válida",
+            "rom_insuficiente": "recorrido observado insuficiente",
+        }
+        causas = list(dict.fromkeys(motivos.get(d.get("motivo"), "señal no válida") for d in descartes))
+        razon = "No se validaron repeticiones: " + "; ".join(causas) + "."
+        consejo = ("Graba el disco completo con cámara fija, incluyendo reposo antes "
+                   "de iniciar y el final de la última subida.")
     elif cobertura < 40.0:
         razon = (f"El disco solo fue visible en el {cobertura:.0f}% del video "
                  f"({con_disco} de {totales} frames): no hay señal suficiente "
@@ -623,18 +672,19 @@ def _generar_contexto_llm(reps_completadas: int, velocidades_globales: list,
     vl_pct = a.get("vl_pct")
     fatiga_str = (f"{vl_pct:.1f}%" if vl_pct is not None
                   else ("N/A (Single: no hay degradación intra-serie)"
-                        if es_single else "0.0%"))
+                        if es_single else "N/A (repeticiones no comparables)"))
 
     detalle_reps_str = ""
     for r in registro:
         trans = (f"{int(r.t_amortiguacion_s * 1000)} ms"
                  if r.t_amortiguacion_s is not None else "N/A")
+        vl_txt = f"{r.vl_pct:.1f}%" if r.vl_pct is not None else "N/D (no comparable)"
         detalle_reps_str += (
             f"*Rep {r.rep}* -> Media: *{r.v_avg:.3f} m/s* | "
             f"Pico: _{r.v_peak:.3f} m/s_ | MPV: {r.mpv:.3f} m/s | "
             f"ROM: {r.rom_cm:.1f} cm | Conc: {r.tiempo_s:.2f}s | "
             f"Exc: {r.t_excentrica_s:.2f}s | Trans: {trans} | "
-            f"DesvX: {r.desv_horizontal_cm:.1f} cm | VL: {r.vl_pct:.1f}%\n")
+            f"DesvX: {r.desv_horizontal_cm:.1f} cm | VL: {vl_txt}\n")
 
     rir_val = a.get("rir_velocidad")
     if rir_val is None and a.get("reps_restantes"):
@@ -665,6 +715,9 @@ def _generar_contexto_llm(reps_completadas: int, velocidades_globales: list,
     t = a.get("tempo", {})
     amort_txt = (f"{t.get('amortiguacion_media_ms')} ms"
                  if t.get('amortiguacion_media_ms') is not None else "N/A")
+    control_txt = "\n".join(_lineas_control_volumen(a)) or "Sin cruce de umbral registrado ni tonelaje disponible."
+    descartes = a.get("descartes") or []
+    motivos_descartes = ", ".join(sorted({str(d.get("motivo", "no_especificado")) for d in descartes})) or "ninguno"
 
     contexto_final = f"""Eres el motor analítico de Iron Progress, un coach experto especializado en Velocity Based Training (VBT). Tu función es analizar la cinemática de la serie con máxima rigurosidad científica internamente, pero EXPRESAR tus conclusiones en un lenguaje de gimnasio motivador, directo y muy fácil de entender para el levantador.
 
@@ -672,11 +725,11 @@ def _generar_contexto_llm(reps_completadas: int, velocidades_globales: list,
 - Serie Estándar (Formato Atrapable): {resumen_serie_estandar}
 - Ejercicio: {ejercicio.upper()} (perfil VBT aplicado: {perfil.nombre})
 - Carga en barra: {carga_txt}
-- Repeticiones Completadas: {reps_completadas}
+- Repeticiones aceptadas por el análisis: {reps_completadas}
 - RPE Estimado: {rpe_txt}
 - RIR Estimado: {rir_txt}
 - e1RM Estimado: {e1rm_txt}
-- Pérdida de Velocidad (VL %, vs la rep más rápida): {fatiga_str}
+- Pérdida de Velocidad (VL %, vs la mejor rep comparable observada hasta ese momento): {fatiga_str}
 - Velocidad Media Concéntrica (VCM): {v_prom:.3f} m/s
 
 [TELEMETRÍA DETALLADA DE LA SERIE]
@@ -684,6 +737,12 @@ def _generar_contexto_llm(reps_completadas: int, velocidades_globales: list,
 
 [DESGLOSE CINEMÁTICO POR REPETICIÓN]
 {detalle_reps_str}
+[CALIDAD DE MEDICIÓN Y CONTROL DE VOLUMEN]
+{control_txt}
+- Motivos de descarte: {motivos_descartes}.
+- Un segmento descartado no equivale necesariamente a una repetición física. No inventes las repeticiones ni el volumen que no se pudieron medir.
+- Un VL N/A no significa fatiga cero. No recalcules referencias con repeticiones de ROM no comparable.
+
 [ANÁLISIS DETERMINISTA DEL MOTOR — TU ÚNICA FUENTE DE VERDAD]
 Estos hallazgos YA fueron calculados con los datos. Tu trabajo es narrarlos y traducirlos, NO recalcularlos ni contradecirlos:
 {hallazgos}
@@ -709,19 +768,17 @@ Para estimar la carga sobre el 1RM basado en la velocidad de la primera repetici
 - Press Banca: Fuerza-Vel (80-89%) = 0.42 - 0.26 m/s | Max Fuerza (90-100%) = 0.25 - MVT
 - Dominadas: Fuerza-Vel (80-89%) = 0.59 - 0.44 m/s | Max Fuerza (90-100%) = 0.43 - MVT
 
-[BASE DE CONOCIMIENTO 3: ESPECTRO DE ADAPTACIÓN Y FATIGA (VELOCITY LOSS - VL)]
-Si la serie tiene múltiples repeticiones, el VL (%) dicta el fenotipo celular:
-- 10% VL (4-6 RIR): Neurogénica Pura. Estrés lactácido nulo. Mantiene fibras rápidas IIX, aumenta Salto Vertical (CMJ) y potencia pico.
-- 20% VL (2-3 RIR): Fuerza Máxima Híbrida. Optimiza eficiencia neural con bajo daño tisular.
-- 30% VL (1-2 RIR): Miogénica Estructural. Umbral primario para hipertrofia miofibrilar. Alta fatiga y amoníaco.
-- 40%+ VL (0 RIR/Fallo en tren inferior): Miogénica Extrema. Conversión a fibras IIA. Agotamiento masivo del SNC. Requiere >72h de recuperación.
-*Nota: En Press de Banca y Dominadas, el fallo absoluto ocurre cerca del 50-60% VL.*
+[INTERPRETACIÓN DE LA PÉRDIDA DE VELOCIDAD]
+VL expresa el descenso de la velocidad media concéntrica entre repeticiones comparables.
+No permite deducir por sí solo fallo muscular, RIR exacto, daño tisular, tipo de fibra, adaptación conseguida ni horas de recuperación.
+El umbral de control es configurable: informa el cruce observado y las repeticiones posteriores sin presentarlo como una prescripción universal.
+RIR, RPE y e1RM son estimaciones del modelo, no mediciones directas ni garantías.
 
 [INSTRUCCIONES DE ANÁLISIS EXCLUSIVAS Y ESTILO DE RESPUESTA]
 0. REGISTRO DE SERIE: El bloque [DATOS ESTRUCTURADOS DE LA SERIE PARA GUARDAR EN HISTORIAL] contiene el formato exacto '{resumen_serie_estandar}' (kg + cantidad de reps + RPE + RIR) necesario para invocar la herramienta registrar_serie_completada o guardar la serie en el historial si la conversación lo amerita.
 1. INTENSIDAD DE LA CARGA: ¿Qué tan pesado estuvo? Menciona el %1RM estimado y, si existe, el 1RM de hoy en kg. Si la carga no fue informada, escribe exactamente 'peso por calibrar' y pídele los kg al atleta.
-2. FATIGA Y ESFUERZO: ¿Qué tan cerca del fallo se quedó? Traduce el VL% y di EXPLÍCITAMENTE cuántas reps le quedaban en el tanque ({reps_rest_txt}) y el RPE/RIR. Si el RPE es 9.5-10 o el VL > 35%, reconoce el agotamiento total de la serie; PROHIBIDO decir 'sin agotarte del todo'.
-3. OBJETIVO LOGRADO: Traduce el tipo de adaptación conseguida con esta serie a palabras simples.
+2. FATIGA Y ESFUERZO: Describe el VL disponible y presenta RIR/RPE como estimaciones ({reps_rest_txt}); si no están disponibles, dilo. No declares agotamiento total o fallo por un porcentaje de VL.
+3. OBJETIVO DE LA SERIE: Relaciona las mediciones disponibles con el objetivo de entrenamiento sin asegurar adaptaciones fisiológicas a partir de una sola serie.
 4. QUÉ HACER AHORA: Da la orden directa del motor para la siguiente serie (carga, corte de reps y prioridad técnica si la hay). Si sugieres bajar la carga, el peso sugerido DEBE ser numéricamente menor al levantado hoy ({carga_txt}).
 5. VARIABILIDAD: Varía tu redacción respecto a turnos anteriores; prohibido repetir frases cliché o plantillas idénticas.
 
