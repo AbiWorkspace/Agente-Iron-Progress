@@ -5,17 +5,19 @@
 ### Un entrenador de fuerza que vive en tu WhatsApp
 
 **Planifica tus mesociclos, calcula tus cargas, analiza tus vídeos y ajusta tu semana según tu fatiga real.**
-Todo con un LLM que corre en local — sin enviar tus datos a ninguna nube.
+Elige un LLM local con Ollama o conecta OpenAI, Claude, Gemini, DeepSeek o un servidor compatible. El proveedor elegido recibe el contexto del atleta.
+
+[Guía de Docker, proveedores, revisión de respuestas y piloto AWS 2026–2027](docs/piloto_nube.md)
 
 <br>
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.139-009688?style=flat-square&logo=fastapi&logoColor=white)
-![Ollama](https://img.shields.io/badge/Ollama-Qwen3.6_27B-000000?style=flat-square&logo=ollama&logoColor=white)
+![Ollama](https://img.shields.io/badge/Ollama-local-000000?style=flat-square&logo=ollama&logoColor=white)
 ![WhatsApp](https://img.shields.io/badge/WhatsApp-Cloud_API-25D366?style=flat-square&logo=whatsapp&logoColor=white)
 ![ChromaDB](https://img.shields.io/badge/RAG-ChromaDB-FF6B6B?style=flat-square)
 ![MediaPipe](https://img.shields.io/badge/Visión-MediaPipe_·_YOLO-0097A7?style=flat-square)
-![Local first](https://img.shields.io/badge/100%25-local-8A2BE2?style=flat-square)
+![Local first](https://img.shields.io/badge/Local-first-8A2BE2?style=flat-square)
 
 </div>
 
@@ -78,7 +80,7 @@ flowchart TB
     Q --> C{{"Orquestador<br/>llm_service.py"}}
 
     C --> D["🐍 Interceptores deterministas<br/><i>Python actúa, el LLM solo redacta</i>"]
-    C --> E["🧠 Qwen3.6 27B · Ollama<br/>23 herramientas · 40k contexto"]
+    C --> E["🧠 LLM local o remoto<br/>24 herramientas · revisión acotada"]
     C --> F["🛡️ 6 redes de validación<br/><i>anti-alucinación</i>"]
 
     D --> G[("SQLite<br/>diario de series")]
@@ -262,7 +264,7 @@ El sufijo `*` marca lo que resolvió Python en vez del modelo. Además hay **32 
 | Capa | Tecnología |
 |---|---|
 | **API** | FastAPI · Uvicorn · webhook de WhatsApp Cloud API con validación HMAC · cola FIFO por atleta |
-| **LLM** | Qwen3.6 27B (Q4_K_M) sobre Ollama, **40 960 de contexto**, thinking selectivo por turno |
+| **LLM** | Ollama por defecto (32 768 de contexto), OpenAI, Anthropic, Gemini, DeepSeek y compatibles |
 | **RAG** | ChromaDB + `nomic-embed-text` — expediente, bitácora narrativa y biblioteca científica |
 | **Visión** | YOLO (Ultralytics) · OpenCV · MoviePy — motor VBT propio con HUD renderizado sobre el vídeo · MediaPipe Pose para la técnica |
 | **ML propio** | scikit-learn — clasificador de ejercicios (Gradient Boosting) entrenado sobre 49 vídeos propios y 23 variables de pose |
@@ -272,41 +274,24 @@ El sufijo `*` marca lo que resolvió Python en vez del modelo. Además hay **32 
 | **Hardware** | Probado en AMD RX 7900 XTX (24 GB) con PyTorch ROCm |
 
 > [!IMPORTANT]
-> El nombre del modelo está en **dos** sitios independientes: `services/llm_service.py` (`MODELO_LLM`) y `scripts/resources/Entrenamiento_llm_peticion.py`. Cambiar solo el primero deja el generador de planes pidiendo un modelo que quizá no tengas.
-
-<br>
+> Configura `LLM_PROVIDER` y `LLM_MODEL` una sola vez en `.env`. El chat, la proactividad y el generador de planes comparten esta selección.
 
 ## Puesta en marcha
 
-> [!IMPORTANT]
-> Necesitas una cuenta de **WhatsApp Business (Meta Cloud API)** y **Ollama** corriendo en local.
+Para una instalación nueva en Linux x86-64 usa [la guía de Docker](docs/piloto_nube.md). El piloto incluye PyTorch CPU, FFmpeg y los dos modelos de visión. Para usar WhatsApp configura las credenciales de Meta y un webhook HTTPS.
+
+Si ya tienes el entorno local de GPU, conserva tu instalación y tu `.env`. Instala `jsonschema==4.26.0` si te falta. El archivo `requirements.txt` describe el entorno histórico ROCm, incluida una versión de MediaPipe retirada de PyPI. El conjunto instalable para CPU está en `requirements-cpu.txt`.
 
 ```bash
-# 1. Dependencias
-python -m venv .venv && source .venv/bin/activate
-
-#    PyTorch va PRIMERO y desde el índice de tu GPU (aquí, ROCm)
-pip install torch --index-url https://download.pytorch.org/whl/rocm6.2
-pip install -r requirements.txt
-
-# 2. Modelos
-ollama pull qwen3.6:27b
+# Solo si aún no hay configuración local
+cp -n .env.example .env
+# Selecciona el modelo en .env. Para Ollama comprueba primero el nombre.
+ollama list
+# El índice científico es opcional. Requiere Ollama y PDFs propios.
 ollama pull nomic-embed-text
-
-# 3. Credenciales
-cp .env.example .env      # y rellena los tokens de Meta
-
-# 4. Indexar la biblioteca científica  ← NO es opcional
-#    Sin este paso, 'consultar_libro_cientifico' y 'explicar_tecnica_ejercicio'
-#    devuelven vacío: dos de las 23 herramientas quedan muertas.
 pip install langchain-community langchain-text-splitters pypdf
-#    coloca tus PDFs en scripts/resources/libros_cientificos/
-python scripts/crear_base_conocimiento.py     # ~1 min: 997 páginas únicas → 3.811 fragmentos
-#    (el script deduplica por hash de contenido: un PDF repetido con otro
-#    nombre no se indexa dos veces)
-
-# 5. Arrancar
-python main.py            # health check en http://localhost:8000/
+python scripts/crear_base_conocimiento.py
+python main.py
 ```
 
 El clasificador de ejercicios viaja ya entrenado en `Entrenamiento_modelo_media/clasificador_ejercicios.pkl`, así que **no hay que reentrenarlo** para arrancar. Solo si añades vídeos nuevos al dataset: `1_crear_dataset.py` y después `2_entrenar_modelo.py`.
@@ -345,7 +330,7 @@ El sembrado escribe exactamente lo que escribiría el sistema en producción: la
 │   └── cola_mensajes.py     # cola FIFO por atleta, fusión de ráfaga
 ├── core/
 │   ├── prompt.json          # system prompt: identidad y 17 reglas de decisión
-│   ├── tools.json           # contrato de las 23 herramientas del LLM
+│   ├── tools.json           # contrato de las 24 herramientas del LLM
 │   ├── ejercicios.py        # canonización de nombres de ejercicios
 │   └── config.py            # settings y diagnóstico de variables ausentes
 ├── services/

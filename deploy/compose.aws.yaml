@@ -1,0 +1,25 @@
+services:
+  coach:
+    environment:
+      META_APP_SECRET: ${META_APP_SECRET:?Falta la clave de firma de Meta}
+      VERIFY_TOKEN: ${VERIFY_TOKEN:?Falta el token del webhook}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:?Falta el token de Meta}
+      PHONE_NUMBER_ID: ${PHONE_NUMBER_ID:?Falta el identificador del emisor}
+      LLM_PROVIDER: ${LLM_PROVIDER:?Selecciona un proveedor}
+      LLM_MODEL: ${LLM_MODEL:?Selecciona el modelo del piloto}
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Indica el dominio del piloto}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificados:/data
+      - config_proxy:/config
+    depends_on:
+      coach:
+        condition: service_healthy
+volumes:
+  certificados:
+  config_proxy:

@@ -1,0 +1,12 @@
+{$DOMAIN} {
+    @publico path /api/v1/webhook /healthz
+    handle @publico {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy coach:8000
+    }
+    handle {
+        respond 404
+    }
+}

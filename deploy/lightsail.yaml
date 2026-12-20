@@ -1,0 +1,49 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Iron Progress - piloto de una sola instancia Ubuntu x86_64
+Parameters:
+  BlueprintId:
+    Type: String
+    Description: ID de Ubuntu 24.04 LTS disponible en la region
+  BundleId:
+    Type: String
+    Description: ID del paquete Linux con IPv4 seleccionado tras comprobar precio y RAM
+  KeyPairName:
+    Type: String
+    Description: Nombre de la clave SSH de Lightsail existente en la misma region
+  AdminIPv4:
+    Type: String
+    AllowedPattern: '([0-9]{1,3}\.){3}[0-9]{1,3}'
+    Description: IPv4 publica de administracion sin mascara
+Resources:
+  Coach:
+    Type: AWS::Lightsail::Instance
+    Properties:
+      InstanceName: !Sub '${AWS::StackName}-coach'
+      BlueprintId: !Ref BlueprintId
+      BundleId: !Ref BundleId
+      KeyPairName: !Ref KeyPairName
+      Networking:
+        Ports:
+          - {FromPort: 80, ToPort: 80, Protocol: tcp, Cidrs: ['0.0.0.0/0']}
+          - {FromPort: 443, ToPort: 443, Protocol: tcp, Cidrs: ['0.0.0.0/0']}
+          - FromPort: 22
+            ToPort: 22
+            Protocol: tcp
+            Cidrs:
+              - !Sub '${AdminIPv4}/32'
+      UserData: |
+        #!/bin/bash
+        set -eu
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y docker.io docker-compose-v2
+        systemctl enable --now docker
+  Direccion:
+    Type: AWS::Lightsail::StaticIp
+    DependsOn: Coach
+    Properties:
+      StaticIpName: !Sub '${AWS::StackName}-ip'
+      AttachedTo: !Sub '${AWS::StackName}-coach'
+Outputs:
+  IPv4:
+    Value: !GetAtt Direccion.IpAddress
