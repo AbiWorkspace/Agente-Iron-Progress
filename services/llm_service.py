@@ -14,6 +14,11 @@ from functools import lru_cache
 from pathlib import Path
 
 import aiofiles
+import httpx
+from core.agente import (MAX_LLAMADAS, MAX_RONDAS, herramientas_disponibles,
+                         revisar_borrador, validar_llamada)
+from core.config import settings, _env
+from core.proveedores_llm import ErrorProveedor, chat_remoto, config_llm
 from core.ejercicios import canonizar, detectar   # identidad del movimiento, una sola fuente
 from services.handlers_v9 import (DISPATCHER_V9, fijar_ejercicio_confirmado,
                                   leer_ejercicio_confirmado)
@@ -28,7 +33,7 @@ from langchain_chroma import Chroma
 # ==============================================================================
 # LOGGING A CONSOLA (v3)
 # ==============================================================================
-VERBOSE = True   # ponlo en False en producción si quieres silenciar el detalle
+VERBOSE = not settings.es_produccion
 
 def _trunc(s, n: int = 220) -> str:
     s = str(s).replace("\n", " ⏎ ")
@@ -1514,9 +1519,8 @@ LIMITE_EMERGENCIA = 40
 # ==============================================================================
 # v5 — MODELO Y MODO THINKING
 # ==============================================================================
-# Cambia el modelo AQUÍ (y usa el MISMO nombre + num_ctx en el servicio generador,
-# o tendrás dos modelos rotando en 24 GB y vuelve el thrashing de recargas).
-MODELO_LLM = "Qwen3.8:agent"   # rollback instantáneo: "qwen3:32b"
+MODELO_LLM = config_llm.modelo
+ERRORES_LLM = (ErrorProveedor, httpx.HTTPError, ConnectionError)
 
 # Thinking selectivo: el modelo RAZONA solo en turnos donde decide herramientas
 # o sintetiza sus resultados. Donde Python ya decidió todo (onboarding, casual,
@@ -1524,7 +1528,7 @@ MODELO_LLM = "Qwen3.8:agent"   # rollback instantáneo: "qwen3:32b"
 # Con el 35B-A3B (~60-80 tok/s), ~400 tokens de razonamiento cuestan +5-8s:
 # tiempo total similar al 32B sin pensar, pero con mejor criterio.
 # Interruptor global para A/B: ponlo en False y todo vuelve al modo actual.
-PENSAR_HABILITADO = True
+PENSAR_HABILITADO = config_llm.proveedor == "ollama" and _env("OLLAMA_THINK", "1") == "1"
 
 # v8 (Mandato 6) — la síntesis POST-tools ya no piensa: con think=True el
 # razonamiento tardaba 60s+ a baja velocidad y se comía casi todo num_predict
@@ -1558,7 +1562,7 @@ TOOLS_ESCRITURA = {
     "generar_rutina", "avanzar_dia", "sustituir_ejercicio", "aplicar_descarga",
     "registrar_peso_corporal", "pausar_plan", "reanudar_plan",
     "calcular_rm_exacto", "registrar_serie_completada",
-    "guardar_en_expediente_personal", "actualizar_1rm",
+    "guardar_en_expediente_personal", "actualizar_1rm", "enviar_grafica_progreso", "autorregular_dia",
 }
 
 # Sampling recomendado por Qwen para modo thinking (no-thinking usa tu config)
@@ -1828,14 +1832,24 @@ async def chat_llm(mensajes, tools=None, opciones=None, quien="chat", pensar=Fal
         espera = time.monotonic() - t0
         if espera > 1.0:
             print(f"[LLM] '{quien}' esperó {espera:.1f}s el turno del modelo")
+        if config_llm.proveedor != "ollama":
+            segundos = timeout or TIMEOUT_CHAT
+            try:
+                return await asyncio.wait_for(
+                    chat_remoto(config_llm, mensajes, opciones or OPCIONES_QWEN_32B, tools, segundos),
+                    timeout=segundos,
+                )
+            except asyncio.TimeoutError:
+                raise ErrorProveedor("Tiempo de espera agotado en el proveedor") from None
         usar_thinking = bool(pensar and PENSAR_HABILITADO)
         if DEBUG_PROMPT:
             _volcar_huella_prompt(mensajes, quien)
         kwargs = dict(model=MODELO_LLM,
                       messages=mensajes,
                       keep_alive=-1,
-                      think=usar_thinking,
                       options=opciones or OPCIONES_QWEN_32B)
+        if PENSAR_HABILITADO:
+            kwargs["think"] = usar_thinking
         if tools:
             kwargs["tools"] = tools
         try:
@@ -1859,7 +1873,8 @@ async def chat_llm(mensajes, tools=None, opciones=None, quien="chat", pensar=Fal
             print(f"[LLM] '{quien}' ERROR DE PLANTILLA de Ollama ({_trunc(str(e), 120)}); "
                   f"reintento SIN herramientas")
             log_tools_rotas = kwargs.pop("tools", None) is not None
-            kwargs["think"] = False
+            if PENSAR_HABILITADO:
+                kwargs["think"] = False
             kwargs["messages"] = list(mensajes) + [{
                 "role": "user",
                 "content": ("[SISTEMA]: responde al atleta SOLO con texto natural, en 1-3 "
@@ -1876,25 +1891,11 @@ async def chat_llm(mensajes, tools=None, opciones=None, quien="chat", pensar=Fal
               f"({len(mensajes)} msgs, done_reason={done_reason or '?'}, "
               f"thinking={'sí, ' + str(len(razonamiento)) + ' chars' if razonamiento else 'no'})")
         print(f"[LLM-PERF] '{quien}' {_desglose_tiempos(resp)}")
-        if razonamiento:
-            # Oro para depurar el criterio: SE VE por qué eligió (o no) una herramienta.
-            print(f"[LLM-THINK] '{quien}': {_trunc(razonamiento, 300)}")
-
-        # v8 (Mandato 6) — AUTO-RESCATE DE TRUNCAMIENTO: el thinking se comió el
-        # num_predict y el contenido real quedó mutilado. Sin tool calls que
-        # procesar, reintenta sin thinking con presupuesto íntegro para contenido.
-        #
-        # v13 — el reintento ya NO va A CIEGAS. Medido (bench_techo_thinking, 48
-        # llamadas): relanzar sin thinking y sin contexto recupera la tool call
-        # 1 vez de 3; reinyectando el razonamiento que YA se hizo, 2 de 3. Tiene
-        # sentido: se habían gastado ~3.000 tokens analizando el caso y se tiraban
-        # enteros, así que el modelo volvía a decidir sin nada. Es lo que producía
-        # el patrón del log del 2026-07-28: 121,7 s, contenido=0, ninguna tool
-        # call, y el coach inventándose un "error técnico" que nunca hubo.
+        # Reintento local acotado sin registrar ni reenviar el razonamiento.
         if (str(done_reason) == "length" and usar_thinking
                 and not msg.get("tool_calls") and len(contenido.strip()) < 60):
             print(f"[LLM] '{quien}' TRUNCADO por presupuesto (contenido={len(contenido)} chars); "
-                  f"reintento sin thinking, reusando {len(razonamiento)} chars de razonamiento")
+                  "reintento sin thinking")
             kwargs["think"] = False
             # v14 — 1536 era fijo: un turno que pedía 2048 (semana completa) se
             # rescataba con MENOS presupuesto del que necesitaba y volvía a salir
@@ -1903,17 +1904,6 @@ async def chat_llm(mensajes, tools=None, opciones=None, quien="chat", pensar=Fal
             kwargs["options"] = {**(opciones or OPCIONES_QWEN_32B),
                                  "num_predict": max(1536, int((opciones or {}).get(
                                      "num_predict", 0) or 0) // 2)}
-            if razonamiento.strip():
-                # Mensaje aparte y NO persistido: igual que el resto de rescates
-                # (_forzar_respuesta_texto), esta llamada es excepcional y su
-                # prompt no tiene que ser prefijo del turno siguiente.
-                kwargs["messages"] = list(mensajes) + [{
-                    "role": "user",
-                    "content": ("[RAZONAMIENTO YA HECHO — no lo repitas, concluye desde aquí]:\n"
-                                + razonamiento.strip()
-                                + "\n\n[SISTEMA]: se agotó el presupuesto de análisis. DECIDE YA: "
-                                  "emite la herramienta que corresponda o responde en corto. "
-                                  "No sigas razonando.")}]
             try:
                 resp = await asyncio.wait_for(cliente_ollama.chat(**kwargs),
                                               timeout=timeout or TIMEOUT_CHAT)
@@ -1972,9 +1962,9 @@ async def clasificar_intencion_plan(mensaje: str, numero_usuario: str = "") -> s
 # CHROMADB
 # ==============================================================================
 carpeta_chroma   = os.path.join(carpeta_data, "chroma_db")
-motor_embeddings = OllamaEmbeddings(model="nomic-embed-text")
+motor_embeddings = OllamaEmbeddings(model="nomic-embed-text", base_url=_env("OLLAMA_HOST") or None)
 
-if os.path.exists(carpeta_chroma) and os.listdir(carpeta_chroma):
+if _env("RAG_ENABLED", "1") == "1" and os.path.exists(carpeta_chroma) and os.listdir(carpeta_chroma):
     try:
         db_cientifica = Chroma(persist_directory=carpeta_chroma,
                                embedding_function=motor_embeddings,
@@ -3627,7 +3617,7 @@ def _propiedades_por_tool() -> dict[str, frozenset]:
     return mapa
 
 
-def _normalizar_args_tool(nombre_tool: str, args: dict, usuario: str = "") -> dict:
+def _normalizar_args_tool(nombre_tool: str, args: dict, usuario: str = "", *, estricto=False) -> dict:
     """Traduce los sinónimos de argumento al nombre canónico del schema.
     Idempotente (aplicarla dos veces da lo mismo) y no destructiva: si el
     canónico ya viene con valor, gana él y el alias se descarta."""
@@ -3654,6 +3644,8 @@ def _normalizar_args_tool(nombre_tool: str, args: dict, usuario: str = "") -> di
     # equivocado se veía igual que uno que nunca se mandó. Se descartan (para que
     # no lleguen al handler) pero SIEMPRE se registran: este log es la pista de
     # que falta un alias en _ALIAS_ARGS.
+    if estricto:  # El despachador rechaza los sobrantes, en lugar de ejecutarlos en silencio.
+        return salida
     declaradas = _propiedades_por_tool().get(nombre_tool)
     if declaradas:
         sobran = [k for k in salida if k not in declaradas]
@@ -3684,16 +3676,14 @@ def _extraer_tool(tool) -> tuple[str, dict]:
     try:
         if hasattr(tool, "function"):
             nombre = tool.function.name
-            args = tool.function.arguments or {}
+            args = tool.function.arguments
         else:
             nombre = tool["function"]["name"]
             args = tool["function"].get("arguments", {})
-
-        if not isinstance(args, dict):
-            try:
-                args = json.loads(args) if isinstance(args, str) else {}
-            except json.JSONDecodeError:
-                args = {}
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict) or not isinstance(nombre, str):
+            return "", {}
         return nombre, args
     except Exception:
         return "", {}
@@ -4016,8 +4006,8 @@ def consultar_expediente_atleta(numero_usuario: str, concepto: str, vector=None)
     except Exception as e:
         return f"Error al leer expediente: {e}"
 
-def guardar_dato_en_expediente(numero_usuario: str, texto_dato: str):
-    if not db_perfil_atleta or not texto_dato.strip(): return
+def guardar_dato_en_expediente(numero_usuario: str, texto_dato: str) -> bool:
+    if not db_perfil_atleta or not texto_dato.strip(): return False
     try:
         # v4: anti-duplicados — la nota de la rodilla se guardaba una y otra vez
         # y luego el RAG la recuperaba en cada turno (el "loro"). Si ya existe un
@@ -4027,7 +4017,7 @@ def guardar_dato_en_expediente(numero_usuario: str, texto_dato: str):
         if previos and previos[0][1] < 0.25:
             log(numero_usuario, "EXPEDIENTE",
                 f"dato casi idéntico ya existía; no se duplica: {_trunc(texto_dato, 90)}")
-            return
+            return True
     except Exception:
         pass
     try:
@@ -4036,12 +4026,12 @@ def guardar_dato_en_expediente(numero_usuario: str, texto_dato: str):
             metadatas=[{"numero_usuario": str(numero_usuario), "fecha": datetime.now().strftime("%Y-%m-%d")}]
         )
         log(numero_usuario, "EXPEDIENTE", f"guardado: {_trunc(texto_dato, 90)}")
+        return True
     except Exception as e:
-        print(f"[ERROR RAG PERFIL]: {e}")
+        print(f"[ERROR RAG PERFIL]: {type(e).__name__}")
+        return False
 
 async def construir_contexto_enriquecido(numero_usuario: str, mensaje: str) -> str:
-    if not (db_perfil_atleta or db_memoria_atleta or db_cientifica):
-        return ""
 
     # Si viene de telemetría sintética de video, buscar sobre el texto real del atleta
     # para evitar que 2000 caracteres de fórmulas y tablas diluyan el vector
@@ -4054,20 +4044,21 @@ async def construir_contexto_enriquecido(numero_usuario: str, mensaje: str) -> s
             m_ej = re.search(r"EJERCICIO CONFIRMADO POR EL ATLETA:\s*(.*?)(?=\.|\n|\Z)", mensaje)
             texto_busqueda = m_ej.group(1).strip() if m_ej else "entrenamiento de fuerza"
 
-    # UN solo embedding para las tres colecciones (antes: tres idénticos).
-    vector = await asyncio.to_thread(_embebe, texto_busqueda)
-    expediente, historial, ciencia = await asyncio.gather(
-        asyncio.to_thread(consultar_expediente_atleta, numero_usuario, texto_busqueda, vector),
-        asyncio.to_thread(consultar_memoria_historica_atleta, numero_usuario, texto_busqueda, vector),
-        asyncio.to_thread(consultar_literatura_cientifica, texto_busqueda, vector),
-    )
     bloques = []
-    if "Sin datos" not in expediente and "Error" not in expediente:
-        bloques.append(f"[EXPEDIENTE DEL ATLETA]:\n{expediente}")
-    if "No hay registros" not in historial and "Error" not in historial:
-        bloques.append(f"[HISTORIAL NARRATIVO]:\n{historial}")
-    if "No se encontró" not in ciencia and "Error" not in ciencia:
-        bloques.append(f"[EVIDENCIA CIENTÍFICA]:\n{ciencia}")
+    if db_perfil_atleta or db_memoria_atleta or db_cientifica:
+        # UN solo embedding para las tres colecciones (antes: tres idénticos).
+        vector = await asyncio.to_thread(_embebe, texto_busqueda)
+        expediente, historial, ciencia = await asyncio.gather(
+            asyncio.to_thread(consultar_expediente_atleta, numero_usuario, texto_busqueda, vector),
+            asyncio.to_thread(consultar_memoria_historica_atleta, numero_usuario, texto_busqueda, vector),
+            asyncio.to_thread(consultar_literatura_cientifica, texto_busqueda, vector),
+        )
+        if "Sin datos" not in expediente and "Error" not in expediente:
+            bloques.append(f"[EXPEDIENTE DEL ATLETA]:\n{expediente}")
+        if "No hay registros" not in historial and "Error" not in historial:
+            bloques.append(f"[HISTORIAL NARRATIVO]:\n{historial}")
+        if "No se encontró" not in ciencia and "Error" not in ciencia:
+            bloques.append(f"[EVIDENCIA CIENTÍFICA]:\n{ciencia}")
 
     # RAG / RECUPERACIÓN SOBRE SERIES SQL: Si el mensaje nombra un ejercicio o pide revisar registros/series
     ej_detectado = detectar(texto_busqueda)
@@ -6357,18 +6348,23 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
         restriccion = detectar_restriccion_material(mensaje_usuario)
         if restriccion:
             ya_constaba = restriccion.lower() in str(contexto_extra or "").lower()
-            await asyncio.to_thread(
+            guardado = await asyncio.to_thread(
                 guardar_dato_en_expediente, numero_usuario,
                 f"({fecha_actual}) EQUIPAMIENTO — {restriccion} "
                 f"Dicho por el atleta: \"{str(mensaje_usuario).strip()[:140]}\".")
             equipo_registrado_python = True
             accion_ejecutada = True
-            acciones_ok.append(f"equipamiento anotado en su expediente: {restriccion}")
-            contenido_mensaje += (
-                f"\n\n[SISTEMA — EQUIPAMIENTO ANOTADO]: {restriccion} Queda guardado en su "
-                "expediente, así que en las próximas sesiones ya se tendrá en cuenta y NO hace "
-                "falta que te lo repita. Adapta la sesión de hoy a lo que sí tiene, diciéndole "
-                "qué ejercicio sustituye a cuál. NO llames herramientas para esto.")
+            if not guardado:
+                acciones_fallidas.append("no se pudo guardar la nota en el expediente")
+                contenido_mensaje += ("\n[SISTEMA]: Tenlo en cuenta para hoy. El expediente no está "
+                                      "disponible. No prometas recordarlo en próximas sesiones.")
+            else:
+                acciones_ok.append(f"equipamiento anotado en su expediente: {restriccion}")
+                contenido_mensaje += (
+                    f"\n\n[SISTEMA — EQUIPAMIENTO ANOTADO]: {restriccion} Queda guardado en su "
+                    "expediente, así que en las próximas sesiones ya se tendrá en cuenta y NO hace "
+                    "falta que te lo repita. Adapta la sesión de hoy a lo que sí tiene, diciéndole "
+                    "qué ejercicio sustituye a cuál. NO llames herramientas para esto.")
             log(numero_usuario, "EQUIPO-MATERIAL",
                 restriccion + (" (ya constaba)" if ya_constaba else ""))
 
@@ -6449,17 +6445,22 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
             and not RECUPERACION_RE.search(texto_puro) and _DOLOR_RE.search(texto_puro)):
         partes_dolor = _detectar_partes_cuerpo(texto_puro)
         if partes_dolor:
-            await asyncio.to_thread(
+            guardado = await asyncio.to_thread(
                 guardar_dato_en_expediente, numero_usuario,
                 f"({fecha_actual}) MOLESTIA reportada en: {', '.join(partes_dolor)}. "
                 f"Dicho por el atleta: \"{str(mensaje_usuario).strip()[:160]}\".")
             accion_ejecutada = True
-            acciones_ok.append(f"molestia anotada en su expediente ({', '.join(partes_dolor)})")
-            contenido_mensaje += (
-                f"\n\n[SISTEMA — MOLESTIA ANOTADA]: ya quedó guardado en su expediente que le "
-                f"molesta {' y '.join(partes_dolor)}, con la fecha de hoy. NO llames herramientas "
-                "para guardarlo otra vez. Atiéndelo como coach: pregunta lo justo, adapta lo que "
-                "haga falta y no dramatices.")
+            if not guardado:
+                acciones_fallidas.append("no se pudo guardar la nota en el expediente")
+                contenido_mensaje += ("\n[SISTEMA]: Tenlo en cuenta para hoy. El expediente no está "
+                                      "disponible. No prometas recordarlo en próximas sesiones.")
+            else:
+                acciones_ok.append(f"molestia anotada en su expediente ({', '.join(partes_dolor)})")
+                contenido_mensaje += (
+                    f"\n\n[SISTEMA — MOLESTIA ANOTADA]: ya quedó guardado en su expediente que le "
+                    f"molesta {' y '.join(partes_dolor)}, con la fecha de hoy. NO llames herramientas "
+                    "para guardarlo otra vez. Atiéndelo como coach: pregunta lo justo, adapta lo que "
+                    "haga falta y no dramatices.")
             log(numero_usuario, "MOLESTIA", ", ".join(partes_dolor))
 
     # v6 (F3/F5) — no reinyectar notas de una lesión YA resuelta, salvo que el
@@ -6488,9 +6489,19 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
     #  - onboarding: nunca (el sistema recolecta)
     #  - charla casual: nunca (más fluidez, cero tool calls espurias, menos latencia)
     #  - resto: sí
-    tools_de_turno = None if (onboarding_activo or bloque_onboarding or es_casual) else mis_herramientas
+    completadas = set()
+    if serie_registrada_python:
+        completadas.update(("registrar_serie_completada", "calcular_rm_exacto"))
+    if peso_registrado_python:
+        completadas.add("registrar_peso_corporal")
+    if sustitucion_hecha_python:
+        completadas.add("sustituir_ejercicio")
+    tools_de_turno = None if (onboarding_activo or bloque_onboarding or es_casual) else herramientas_disponibles(
+        mis_herramientas, perfil=bool(db_perfil_atleta), memoria=bool(db_memoria_atleta),
+        ciencia=bool(db_cientifica), completadas=completadas)
+    esquemas = {t["function"]["name"]: t["function"]["parameters"] for t in tools_de_turno or []}
     log(numero_usuario, "TOOLS", "desactivadas este turno" if not tools_de_turno
-        else f"{len(mis_herramientas)} herramientas disponibles")
+        else f"{len(tools_de_turno)} herramientas disponibles")
 
     # v7 — REFUERZO DE EMISIÓN NATIVA
     # v11 — este bloque NUNCA llegaba al modelo: el `+=` iba DESPUÉS del append al
@@ -6535,8 +6546,7 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
 
     try:
         t_llm = time.monotonic()
-        print(f"========== [DEBUG-ORQUESTADOR] INICIO TURNO PRINCIPAL para {numero_usuario} ==========")
-        print(f"[DEBUG-ORQUESTADOR] Tools disponibles: {[t.get('function',{}).get('name') for t in (tools_de_turno or [])]}")
+        fallo_principal = False
         try:
             respuesta = await chat_llm(
                 historial_memoria[numero_usuario],
@@ -6545,6 +6555,12 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                 pensar=pensar_turno,
                 quien="principal"
             )
+        except ERRORES_LLM as error:
+            fallo_principal = True
+            detalle = str(error) if isinstance(error, ErrorProveedor) else type(error).__name__
+            print(f"[LLM] {config_llm.proveedor}: {detalle}")
+            respuesta = {"message": {"content": "No pude obtener una respuesta del modelo. "
+                                     "Revisa el estado de tu registro antes de volver a enviarlo."}}
         except (asyncio.TimeoutError, ollama.ResponseError) as e_ppal:
             # v5.2 — el modelo se colgó: un reintento en frío (sin thinking, presupuesto
             # corto) casi siempre sale en <15s y evita el silencio total hacia WhatsApp.
@@ -6562,12 +6578,13 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                     quien="principal-retry"
                 )
             except Exception as e_retry:
+                fallo_principal = True
                 log(numero_usuario, "RETRY-FAIL",
                     f"reintento en frío falló ({type(e_retry).__name__}); usando fallback de contingencia")
                 respuesta = {
                     "message": {
                         "role": "assistant",
-                        "content": "¡Anotado mi bro! Recibí la información y quedó registrada en el sistema. ¿Cómo te sientes para lo que sigue?"
+                        "content": "No pude completar la respuesta. Revisa tu registro antes de reenviarlo."
                     }
                 }
 
@@ -6577,9 +6594,12 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
         # v8 (Mandato 2) — estado del loop de herramientas:
         #   firmas_ejecutadas: dedupe cross-loop (el modelo repetía el MISMO call en
         #   Loop 1 y Loop 2 bajo latencia alta -> filas DUP en SQLite).
-        max_loops = 3
+        max_loops = MAX_RONDAS
+        restantes = MAX_LLAMADAS
         loop_count = 0
         firmas_ejecutadas: set[str] = set()
+        firmas_rechazadas: set[str] = set()
+        pendientes_correccion = set()
         mensajes_orquestador = list(historial_memoria[numero_usuario])
         # Marca desde dónde son mensajes NUEVOS de este turno (los tool_calls y
         # los [TOOL-RESULT]). Al cerrar el turno se persisten: ver PERSISTIR EL
@@ -6594,6 +6614,7 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
 
         while tools_de_turno and loop_count < max_loops:
             calls = mensaje_salida.get("tool_calls") or []
+            desde_texto = not calls
             if not calls:
                 # v7 — RESCATE: el modelo a veces escribe la tool call como TEXTO
                 rescatadas = _extraer_tools_de_texto(texto_final)
@@ -6604,6 +6625,9 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                 else:
                     break
             loop_count += 1
+            excedidas = len(calls) > restantes
+            calls = calls[:restantes]
+            restantes -= len(calls)
 
             # v8 (Mandato 2) — dedupe INTRA-BATCH: dos calls idénticas en el mismo
             # batch se colapsan a una antes de tocar la base de datos.
@@ -6614,32 +6638,46 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                 # La firma se calcula sobre los args YA normalizados: dos calls que
                 # solo difieren en el alias del argumento ('dato' vs 'dato_a_guardar')
                 # son la misma escritura y deben deduplicarse como tal.
-                n_t = _normalizar_nombre_tool(n_t)
-                a_t = _normalizar_args_tool(n_t, a_t)
+                n_t = _normalizar_nombre_tool(n_t, numero_usuario)
+                a_t = _normalizar_args_tool(n_t, a_t, numero_usuario, estricto=True)
+                # 80 y 80.0 describen el mismo registro.
+                a_t = {k: int(v) if isinstance(v, float) and v.is_integer() else v
+                       for k, v in a_t.items()}
                 firma = f"{n_t}|{json.dumps(a_t, sort_keys=True, ensure_ascii=False)}"
                 if firma in firmas_batch:
                     log(numero_usuario, "TOOL-DUP", f"call duplicada en el batch omitida: {_trunc(firma, 100)}")
                     continue
                 firmas_batch.add(firma)
-                calls_filtradas.append((tool, firma))
+                calls_filtradas.append((n_t, a_t, firma))
 
             resultados_texto: list[str] = []
+            if excedidas:
+                resultados_texto.append("Se omitieron acciones por el límite del turno. No confirmes las omitidas.")
             necesita_reinvocacion = False
+            hay_novedad = False
 
-            for tool, firma in calls_filtradas:
-                nombre, args = _extraer_tool(tool)
-                print(f"[DEBUG-ORQUESTADOR] Tool invocada por LLM: {nombre} | Args: {args}")
-                nombre = _normalizar_nombre_tool(nombre, numero_usuario)
-                args = _normalizar_args_tool(nombre, args, numero_usuario)
+            for nombre, args, firma in calls_filtradas:
+                error_args = validar_llamada(nombre, args, esquemas)
+                if desde_texto and nombre in TOOLS_ESCRITURA:
+                    error_args = "Una escritura requiere una llamada nativa, nunca un ejemplo en texto."
+                if error_args:
+                    resultados_texto.append(f"[{nombre}]: NO ejecutada. {error_args} "
+                                             "Corrige solo con datos conocidos o pregunta al atleta.")
+                    necesita_reinvocacion = True
+                    hay_novedad |= firma not in firmas_rechazadas
+                    firmas_rechazadas.add(firma)
+                    pendientes_correccion.add(nombre)
+                    continue
+                pendientes_correccion.discard(nombre)
 
                 # v8 (Mandato 2) — dedupe CROSS-LOOP: una escritura ya ejecutada en
                 # una vuelta anterior de ESTE turno no se repite jamás.
                 if firma in firmas_ejecutadas and nombre in TOOLS_ESCRITURA:
-                    resultados_texto.append(f"[{nombre}]: ya se ejecutó en este turno con esos mismos "
-                                            "datos; NO se repitió (anti-duplicados).")
+                    resultados_texto.append(f"[{nombre}]: solicitud repetida, usa el resultado anterior. No se repitió.")
                     log(numero_usuario, "TOOL-DUP", f"{nombre} repetida cross-loop; omitida")
                     necesita_reinvocacion = True
                     continue
+                hay_novedad |= firma not in firmas_ejecutadas
                 firmas_ejecutadas.add(firma)
                 log(numero_usuario, "TOOL",
                     f"{nombre}({_trunc(json.dumps(args, ensure_ascii=False), 150)}) [loop {loop_count}]")
@@ -7055,7 +7093,9 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                         # mientras el coach le confirmaba que lo tenía apuntado.
                         dato = str(args.get("dato_a_guardar") or "").strip()
                         if dato:
-                            await asyncio.to_thread(guardar_dato_en_expediente, numero_usuario, dato)
+                            guardado = await asyncio.to_thread(guardar_dato_en_expediente, numero_usuario, dato)
+                            if not guardado:
+                                raise RuntimeError("expediente no disponible")
                             resultados_texto.append(f"[guardar_en_expediente_personal]: anotado: {_trunc(dato, 110)}")
                             acciones_ok.append("dato guardado en su expediente")
                         else:
@@ -7142,8 +7182,8 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                         necesita_reinvocacion = True
 
                 except Exception as e_tool:
-                    resultados_texto.append(f"[{nombre}]: ERROR del sistema — {e_tool}. La acción NO se completó.")
-                    acciones_fallidas.append(f"{nombre}: {_trunc(str(e_tool), 90)}")  # v8 (Mandato 3)
+                    resultados_texto.append(f"[{nombre}]: ERROR del sistema. No confirmes ni repitas la acción.")
+                    acciones_fallidas.append(f"{nombre}: {type(e_tool).__name__}")
                     log(numero_usuario, "TOOL-ERROR", f"{nombre}: {e_tool}")
                     necesita_reinvocacion = True
 
@@ -7162,13 +7202,14 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
             mensajes_orquestador.append({"role": "assistant",
                                          "content": texto_final or "",
                                          "tool_calls": _tool_calls_planos(calls)})
+            ultima_vuelta = loop_count >= max_loops or restantes == 0 or not hay_novedad
+            objetivo = ("Redacta la respuesta final sin pedir más acciones." if ultima_vuelta else
+                        "Comprueba los resultados. Corrige argumentos inválidos o consulta lo que "
+                        "falte si tienes datos. No repitas escrituras. Si ya basta, responde.")
             mensajes_orquestador.append({
                 "role": "user",
-                "content": ("[TOOL-RESULT — datos REALES ya calculados. Redacta tu "
-                            "respuesta final para el atleta usando EXACTAMENTE estos datos, sin "
-                            "inventar nada]:\n" + bloque_resultados)})
+                "content": f"[TOOL-RESULT — {objetivo} Usa solo evidencia real]\n{bloque_resultados}"})
 
-            ultima_vuelta = loop_count >= max_loops - 1
             try:
                 respuesta2 = await chat_llm(
                     mensajes_orquestador,
@@ -7179,7 +7220,7 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                     pensar=PENSAR_POST_TOOLS,   # v8 (Mandato 6): False por defecto
                     quien=f"post-tools-{loop_count}"
                 )
-            except (asyncio.TimeoutError, ollama.ResponseError) as e_post:
+            except (*ERRORES_LLM, asyncio.TimeoutError, ollama.ResponseError) as e_post:
                 # v8 (Mandato 3): el timeout deja huella para el fallback honesto.
                 # v14 — el 500 de plantilla de Ollama sale por la misma puerta: las
                 # herramientas de este turno YA se ejecutaron y sus resultados están
@@ -7193,8 +7234,14 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                 texto_final = ""
                 break
             mensaje_salida = respuesta2.get("message", {}) or {}
-            texto_final = mensaje_salida.get("content", "") or texto_final
+            texto_final = mensaje_salida.get("content", "") or ""
+            if ultima_vuelta:
+                if mensaje_salida.get("tool_calls") or _extraer_tools_de_texto(texto_final):
+                    texto_final = ""
+                break
 
+        if pendientes_correccion:
+            acciones_fallidas.append("solicitud de herramienta rechazada y sin corregir")
         # v4.1 — tool call ESCAPADA como texto con las tools APAGADAS
         if not tools_de_turno and texto_final and ('"name"' in texto_final
                                                    or "tool_call" in texto_final.lower()):
@@ -7205,6 +7252,10 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
                     mensajes_orquestador,
                     "Responde al atleta SOLO con texto natural. Las herramientas están desactivadas "
                     "en este turno: NO escribas JSON ni llamadas a funciones.")
+
+        if texto_final.strip() and tools_de_turno and not fallo_principal:
+            texto_final = await revisar_borrador(
+                chat_llm, mensajes_orquestador, texto_final, acciones_ok, acciones_fallidas, post_opts)
 
         # v8 (Mandato 3) — FALLBACK CON CONTEXTO REAL: antes la instrucción era
         # genérica ('quedó a medias') y el modelo ASUMÍA éxito -> '¡Listo! Serie
@@ -7219,9 +7270,6 @@ async def _generar_respuesta_coach_interno(numero_usuario: str, mensaje_usuario:
             texto_final = "Se me trabó el sistema un segundo bro 🙏 Mándame eso de nuevo porfa."
 
         texto_final = limpiar_texto_para_whatsapp(texto_final)
-        print(f"========== [DEBUG-ORQUESTADOR] FIN TURNO para {numero_usuario} ==========")
-        print(f"[DEBUG-ORQUESTADOR] Texto devuelto: {texto_final!r}")
-        print(f"=========================================================================")
 
         # ======================================================================
         # v3 → v8 (Mandato 1) — VALIDADOR DE KILAJES con whitelist DINÁMICA.

@@ -1,5 +1,5 @@
 import re
-import ollama as ol
+from core.proveedores_llm import chat_rutina
 import json
 from pathlib import Path
 
@@ -28,14 +28,15 @@ tool_ejercicios = {
 
 class ServicioEntrenamiento:
     def __init__(self):
-        self.modelo = "Qwen3.8:agent"
         self.prompt_sistema = self._cargar_prompt_sistema()
 
     # ------------------------------------------------------------------ carga
     def _cargar_prompt_sistema(self) -> str:
         ruta_script = Path(__file__).resolve()
         ruta_raiz = ruta_script.parent.parent.parent
-        ruta_prompt = ruta_raiz / "data" / "prompt_lista_ejercicios.json"
+        ruta_prompt = ruta_raiz / "core" / "prompt_lista_ejercicios.json"
+        if not ruta_prompt.exists():
+            ruta_prompt = ruta_raiz / "data" / "prompt_lista_ejercicios.json"
         try:
             with open(ruta_prompt, "r", encoding="utf-8") as archivo:
                 datos_prompt = json.load(archivo)
@@ -177,19 +178,12 @@ class ServicioEntrenamiento:
                 for ej in ejercicios_de_la_zona)
 
             try:
-                respuesta_ia = ol.chat(
-                    model=self.modelo,
+                respuesta_ia = chat_rutina(
                     messages=[
                         {"role": "system", "content": prompt_instrucciones},
                         {"role": "user", "content": f"Contexto: {contexto_usuario}\nCatalogo:\n{catalogo_texto}"}
                     ],
                     tools=[tool_ejercicios],
-                    # v3 FIX CRÍTICO: qwen3.6 PIENSA POR DEFECTO. Sin think=False
-                    # quemaba los 800 tokens razonando, el tool call salía vacío
-                    # y el auto-rescate (primeros N de la DB, idénticos siempre)
-                    # elegía por ti IGNORANDO la meta. Esa era la causa principal
-                    # de "mismos ejercicios para cualquier meta".
-                    think=False,
                     # num_ctx DEBE coincidir con OPCIONES_QWEN_32B de
                     # services/llm_service.py: es el mismo modelo cargado en la misma
                     # GPU, y si los dos valores difieren Ollama recarga el modelo
@@ -218,6 +212,13 @@ class ServicioEntrenamiento:
                     match = re.search(r'\[(.*?)\]', texto, re.DOTALL)
                     if match:
                         ejercicios_zona = re.findall(r'["\']([^"\']+)["\']', match.group(1))
+
+                # Limitar la selección al catálogo de la zona, aun con salida libre.
+                permitidos = {e["nombre"].casefold(): e["nombre"] for e in ejercicios_de_la_zona}
+                ejercicios_zona = [
+                    permitidos[n] for item in (ejercicios_zona if isinstance(ejercicios_zona, list) else [])
+                    if (n := str(item).split("|")[0].strip().casefold()) in permitidos
+                ]
 
                 # C) AUTO-RESCATE — v3: ahora respeta el PERFIL de la meta en vez
                 # de tomar a ciegas los primeros N de la base de datos.

@@ -13,16 +13,29 @@ Verifica:
 """
 import sys
 import unittest
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ))
 
+from services import db_service
 from services.db_service import consultar_series_atleta
 from services.handlers_v9 import DISPATCHER_V9
 
 
 class TestSeriesHistoricas(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.enterClassContext(patch.object(db_service, "ruta_db", str(Path(tmp) / "series.db")))
+        cls.enterClassContext(patch.object(db_service, "_esquema_listo", False))
+        for ejercicio in ("Peso Muerto", "Sentadilla", "Press Banco Plano"):
+            db_service.guardar_serie_sql("atleta-prueba", {
+                "ejercicio": ejercicio, "peso_kg": 65, "repeticiones": 5, "rpe_reportado": 8,
+            })
+
 
     def test_usuario_sin_registros(self):
         res = consultar_series_atleta("9999999999999", "peso muerto", limite=5)
@@ -33,13 +46,13 @@ class TestSeriesHistoricas(unittest.TestCase):
 
     def test_ejercicio_inexistente(self):
         # Usuario con registros pero ejercicio no existente
-        res = consultar_series_atleta("5217291395298", "ejercicio_ficticio_xyz", limite=5)
+        res = consultar_series_atleta("atleta-prueba", "ejercicio_ficticio_xyz", limite=5)
         self.assertTrue(res["ok"])
         self.assertEqual(res["total_series"], 0)
         self.assertIn("No se encontraron series", res["mensaje"])
 
     def test_consulta_ejercicio_unico(self):
-        res = consultar_series_atleta("5217291395298", "peso muerto", limite=5)
+        res = consultar_series_atleta("atleta-prueba", "peso muerto", limite=5)
         self.assertTrue(res["ok"])
         self.assertGreater(res["total_series"], 0)
         self.assertLessEqual(res["total_series"], 5)
@@ -52,7 +65,7 @@ class TestSeriesHistoricas(unittest.TestCase):
 
     def test_consulta_multiples_ejercicios_balanceados(self):
         # Al pedir dos ejercicios, ambos deben estar presentes (balanceados)
-        res = consultar_series_atleta("5217291395298", "peso muerto y sentadillas", limite=8)
+        res = consultar_series_atleta("atleta-prueba", "peso muerto y sentadillas", limite=8)
         self.assertTrue(res["ok"])
         self.assertIn("Peso Muerto", res["ejercicios_encontrados"])
         self.assertIn("Sentadilla", res["ejercicios_encontrados"])
@@ -65,7 +78,7 @@ class TestSeriesHistoricas(unittest.TestCase):
 
     def test_regex_no_rompe_palabras_con_y(self):
         # Comprobar que no rompa palabras con la letra 'y' dentro
-        res = consultar_series_atleta("5217291395298", "pec flys y sentadillas", limite=5)
+        res = consultar_series_atleta("atleta-prueba", "pec flys y sentadillas", limite=5)
         self.assertTrue(res["ok"])
         self.assertIn("Sentadilla", res["ejercicios_encontrados"])
 
@@ -73,7 +86,7 @@ class TestSeriesHistoricas(unittest.TestCase):
         self.assertIn("consultar_historial_series", DISPATCHER_V9)
         tool_fn = DISPATCHER_V9["consultar_historial_series"]
         import asyncio
-        res = asyncio.run(tool_fn("5217291395298", {"ejercicio": "press banco plano", "limite": 3}))
+        res = asyncio.run(tool_fn("atleta-prueba", {"ejercicio": "press banco plano", "limite": 3}))
         self.assertTrue(res["ok"])
         self.assertGreater(res["total_series"], 0)
         self.assertLessEqual(res["total_series"], 3)
